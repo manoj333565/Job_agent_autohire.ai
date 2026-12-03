@@ -9,6 +9,7 @@ from scrapers.internshala_scraper import InternshalaScraper
 from scrapers.wellfound_scraper import WellfoundScraper
 from scrapers.linkedin_scraper import LinkedInScraper
 from scrapers.naukri_scraper import NaukriScraper
+from scrapers.tavily_scraper import TavilyJobScraper
 
 __all__ = [
     "BaseScraper",
@@ -19,4 +20,5 @@ __all__ = [
     "WellfoundScraper",
     "LinkedInScraper",
     "NaukriScraper",
+    "TavilyJobScraper",
 ]

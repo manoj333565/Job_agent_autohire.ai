@@ -122,11 +122,17 @@ KNOWN_TECH_SKILLS = [
 # ---------------------------------------------------------------------------
 
 def compute_url_hash(url: str) -> str:
-    """Return SHA-256 hex digest of stripped canonical job URL."""
-    if not url:
+    """Return canonical SHA-256 hex digest of stripped job URL."""
+    if not isinstance(url, str) or not url.strip():
         return ""
     clean = url.strip().split("?")[0].rstrip("/")
     return hashlib.sha256(clean.encode("utf-8")).hexdigest()
+
+
+def compute_db_job_hash(url: str) -> str:
+    """Return deterministic 16-char SHA-256 job_hash matching DatabaseManager.make_job_hash."""
+    from database.db_manager import DatabaseManager
+    return DatabaseManager.make_job_hash(url)
 
 
 def extract_tech_keywords(text: str) -> List[str]:
@@ -152,10 +158,13 @@ def stage1_url_deduplication(job: Dict[str, Any], existing_hashes: set) -> Tuple
     if not url:
         return False, "REJECT_NO_URL: Job has no URL"
     h = compute_url_hash(url)
+    db_h = compute_db_job_hash(url)
     raw_h = hashlib.sha256(url.encode("utf-8")).hexdigest()
-    if h in existing_hashes or raw_h in existing_hashes:
-        return False, f"REJECT_DUPLICATE: URL already tracked (hash={h[:12]}...)"
-    return True, f"PASS_UNIQUE: hash={h[:12]}..."
+    if not db_h:
+        return False, "REJECT_NO_HASH: Could not derive job hash from URL"
+    if h in existing_hashes or raw_h in existing_hashes or db_h in existing_hashes:
+        return False, f"REJECT_DUPLICATE: URL already tracked (hash={db_h}...)"
+    return True, f"PASS_UNIQUE: hash={db_h}..."
 
 
 def stage2_title_blacklist(job: Dict[str, Any], blacklist: Optional[List[str]] = None) -> Tuple[bool, str]:
@@ -336,13 +345,16 @@ class FilterService:
         try:
             conn = self.db._get_conn()
 
-            # 1. Load existing URL hashes from applications table
-            rows = conn.execute("SELECT job_url FROM applications WHERE job_url IS NOT NULL").fetchall()
+            # 1. Load existing URL hashes and job_hash values from applications table
+            rows = conn.execute("SELECT job_hash, job_url FROM applications WHERE job_url IS NOT NULL OR job_hash IS NOT NULL").fetchall()
             self._existing_hashes = set()
             for r in rows:
+                if r["job_hash"]:
+                    self._existing_hashes.add(r["job_hash"].strip())
                 if r["job_url"]:
                     u = r["job_url"].strip()
                     self._existing_hashes.add(compute_url_hash(u))
+                    self._existing_hashes.add(compute_db_job_hash(u))
                     clean_u = u.split("?")[0].rstrip("/")
                     self._existing_hashes.add(compute_url_hash(clean_u))
                     self._existing_hashes.add(hashlib.sha256(u.encode("utf-8")).hexdigest())
@@ -464,12 +476,17 @@ class FilterService:
 
             if passes_all:
                 passed_job = dict(job)
+                db_hash = compute_db_job_hash(job_url)
+                if db_hash and not passed_job.get("job_hash"):
+                    passed_job["job_hash"] = db_hash
                 # Compute and attach skills gap report
                 passed_job["skills_gap_report"] = self.get_skills_gap_report(job)
                 passed.append(passed_job)
                 self._stats["passed"] += 1
                 if add_new_hashes and job_url:
                     self._existing_hashes.add(compute_url_hash(job_url))
+                    if db_hash:
+                        self._existing_hashes.add(db_hash)
 
         logger.info(
             f"[FilterService] Processed {self._stats['total_input']} jobs -> {len(passed)} passed, {len(rejected)} rejected "

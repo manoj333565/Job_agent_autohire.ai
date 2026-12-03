@@ -69,8 +69,8 @@ def apply_jobs_node(state: AgentState) -> Dict[str, Any]:
 
         queue_id = job.get("queue_id")
 
-        title = job.get("title", "Job")
-        company = job.get("company", "Company")
+        title = job.get("title") or job.get("job_title") or "Untitled Job"
+        company = job.get("company") or job.get("company_name") or "Confidential"
 
         # Require the actual approval queue ID.
         if queue_id is None:
@@ -82,8 +82,28 @@ def apply_jobs_node(state: AgentState) -> Dict[str, Any]:
             )
             continue
 
+        job_url = (job.get("job_url") or job.get("url") or "").strip()
+        job_hash = (job.get("job_hash") or db.make_job_hash(job_url)).strip()
+        if not db.is_valid_job_hash(job_hash):
+            logger.warning(
+                "[ApplyNode] Blocking '%s' at '%s' (Queue ID %s): invalid or missing job hash.",
+                title,
+                company,
+                queue_id,
+            )
+            applied_results.append({
+                "job_hash": job_hash,
+                "title": title,
+                "company": company,
+                "portal": (job.get("portal") or "direct").lower(),
+                "status": "blocked",
+                "reason": "REJECT_NO_HASH: Invalid or missing job hash",
+                "dry_run": dry_run,
+            })
+            continue
+
         result = apply_service.apply_to_job(
-            job,
+            {**job, "job_hash": job_hash, "title": title, "company": company},
             queue_id=queue_id,
         )
 
@@ -92,8 +112,8 @@ def apply_jobs_node(state: AgentState) -> Dict[str, Any]:
         logger.info(
             "[ApplyNode] %s: %s at %s",
             result.get("status"),
-            title,
-            company,
+            result.get("title", title),
+            result.get("company", company),
         )
 
     log_entry = (

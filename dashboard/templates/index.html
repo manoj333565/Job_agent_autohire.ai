@@ -118,6 +118,19 @@
         </li>
 
         <li class="nav-item">
+          <a href="#report" class="nav-link" data-tab="tab-report">
+            <svg class="nav-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+              stroke-width="2">
+              <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+              <polyline points="14 2 14 8 20 8"></polyline>
+              <line x1="16" y1="13" x2="8" y2="13"></line>
+              <line x1="16" y1="17" x2="8" y2="17"></line>
+            </svg>
+            <span class="nav-title">Daily HTML Report</span>
+          </a>
+        </li>
+
+        <li class="nav-item">
           <a href="#settings" class="nav-link" data-tab="tab-settings">
             <svg class="nav-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
               stroke-width="2">
@@ -221,6 +234,13 @@
           </svg>
         </div>
 
+        <!-- Dark Mode Toggle -->
+        <button class="header-pill theme-toggle-btn" id="themeToggleBtn" onclick="toggleDarkMode()"
+          title="Toggle Dark / Light Theme" aria-label="Toggle Dark Mode">
+          <span id="themeToggleIcon">🌙</span>
+          <span id="themeToggleLabel">Dark</span>
+        </button>
+
         <!-- Primary Action Button: Start Auto-Applied / Run Agent -->
         <button class="btn btn-primary btn-run-agent" id="btnRunAgent" onclick="triggerAgentRun()">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
@@ -307,7 +327,7 @@
             <div class="metric-data">
               <div class="metric-value" id="cardDripProgress">0 / 0</div>
               <div class="metric-label">HR Outreach Drip Progress</div>
-              <div class="metric-delta text-muted" id="cardDripPercentage">0% Completed (50/day)</div>
+              <div class="metric-delta text-muted" id="cardDripPercentage">0% Completed (15/day)</div>
             </div>
           </div>
 
@@ -565,10 +585,13 @@
         <div class="section-toolbar">
           <div class="toolbar-left">
             <h2 class="section-heading">HR Email Discovery & Drip Campaign</h2>
-            <p class="section-sub">Automated recruiter enrichment & steady 50-contact daily PDF drip pipeline</p>
+            <p class="section-sub">Automated recruiter enrichment & steady 15-contact daily PDF drip pipeline</p>
           </div>
 
           <div class="toolbar-right">
+            <button class="btn btn-primary btn-sm mr-2" id="btnDispatchApprovedDrip" onclick="dispatchApprovedDripBatch()">
+              <span>Dispatch Approved Drip Queue</span>
+            </button>
             <button class="btn btn-outline btn-sm" onclick="sendTestEmail()">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                 <line x1="22" y1="2" x2="11" y2="13"></line>
@@ -584,12 +607,12 @@
           <div class="drip-header">
             <div>
               <h3 class="card-title">Verified HR Contacts Drip Progress</h3>
-              <p class="card-sub">Daily limit: 50 emails to protect Gmail sender reputation</p>
+              <p class="card-sub">Daily limit: 15 emails to protect Gmail sender reputation (<span id="outreachAuditNote">Real Gmail sends only</span>)</p>
             </div>
             <div class="drip-stats-chips">
               <span class="chip chip-blue" id="dripSentCount">Sent: 0</span>
               <span class="chip chip-green" id="dripRemainingCount">Remaining: 0</span>
-              <span class="chip chip-amber" id="dripDailyQuota">Today: 0 / 50</span>
+              <span class="chip chip-amber" id="dripDailyQuota">Today: 0 / 15</span>
             </div>
           </div>
 
@@ -599,6 +622,70 @@
           <div class="progress-bar-labels">
             <span id="dripPercentLabel">0% Completed</span>
             <span id="dripTargetLabel">Target: 0 verified recruiters</span>
+          </div>
+
+          <div class="metrics-grid mt-3" style="margin-top: 16px;">
+            <div class="metric-card">
+              <div class="metric-data">
+                <div class="metric-value" id="outreachMetricImported">0</div>
+                <div class="metric-label">Imported Contacts</div>
+                <div class="metric-delta text-muted">Verified: <span id="outreachMetricVerified">0</span></div>
+              </div>
+            </div>
+            <div class="metric-card">
+              <div class="metric-data">
+                <div class="metric-value" id="outreachMetricAwaitingReview">0</div>
+                <div class="metric-label">Awaiting Review</div>
+                <div class="metric-delta text-muted">Invalid/Suppressed: <span id="outreachMetricInvalid">0</span></div>
+              </div>
+            </div>
+            <div class="metric-card">
+              <div class="metric-data">
+                <div class="metric-value" id="outreachMetricAwaitingApproval">0</div>
+                <div class="metric-label">Awaiting Approval</div>
+                <div class="metric-delta text-muted">Approved Ready: <span id="outreachMetricApprovedReady">0</span></div>
+              </div>
+            </div>
+            <div class="metric-card">
+              <div class="metric-data">
+                <div class="metric-value" id="outreachMetricSent">0</div>
+                <div class="metric-label">Sent / Failed</div>
+                <div class="metric-delta text-muted">Failed: <span id="outreachMetricFailed">0</span> · Uncertain: <span id="outreachMetricUncertain">0</span></div>
+              </div>
+            </div>
+            <div class="metric-card">
+              <div class="metric-data">
+                <div class="metric-value" id="outreachMetricRemainingCap">15</div>
+                <div class="metric-label">Remaining Daily Cap</div>
+                <div class="metric-delta text-muted">15 real sends / day</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Approved Drip Queue Ready for Explicit Dispatch -->
+        <div class="card mb-4">
+          <div class="card-header">
+            <h3 class="card-title">Approved Outreach Awaiting Dispatch</h3>
+          </div>
+          <div class="table-responsive">
+            <table class="saas-table" id="approvedReadyTable">
+              <thead>
+                <tr>
+                  <th>Queue #</th>
+                  <th>Recipient</th>
+                  <th>Company</th>
+                  <th>Type</th>
+                  <th>Subject</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody id="approvedReadyTableBody">
+                <tr>
+                  <td colspan="6" class="text-center py-4 text-muted">No approved items awaiting dispatch.</td>
+                </tr>
+              </tbody>
+            </table>
           </div>
         </div>
 
@@ -934,6 +1021,30 @@
         </div>
       </section>
 
+      <!-- =================================================================== -->
+      <!-- TAB 9: INLINE DAILY HTML EXECUTIVE REPORT                           -->
+      <!-- =================================================================== -->
+      <section id="tab-report" class="tab-pane">
+        <div class="section-toolbar">
+          <div class="toolbar-left">
+            <h2 class="section-heading">Daily HTML Executive Report</h2>
+            <p class="section-sub" id="dailyReportMeta">Latest generated pipeline briefing</p>
+          </div>
+          <div class="toolbar-right">
+            <button class="btn btn-outline btn-sm" onclick="loadDailyReport(false)">Reload Latest</button>
+            <button class="btn btn-primary btn-sm" onclick="loadDailyReport(true)">Regenerate Safe Preview</button>
+          </div>
+        </div>
+
+        <div class="card report-viewer-card">
+          <div id="dailyReportPlaceholder" class="text-muted py-4 text-center">
+            Loading latest daily executive report...
+          </div>
+          <iframe id="dailyReportFrame" class="report-iframe" title="Daily HTML Executive Report"
+            sandbox="allow-same-origin" style="display:none;"></iframe>
+        </div>
+      </section>
+
     </main>
   </div>
 </div>
@@ -961,12 +1072,12 @@
 
 <!-- Approval Review Modal -->
 <div class="modal-backdrop" id="approvalReviewModal" role="dialog" aria-hidden="true">
-  <div class="modal-card">
+  <div class="modal-card modal-lg" style="max-width: 820px;">
     <div class="modal-header">
       <h3 class="modal-title" id="approvalModalTitle">Review Application Draft</h3>
       <button class="modal-close" onclick="closeModal('approvalReviewModal')">&times;</button>
     </div>
-    <div class="modal-body" id="approvalModalBody">
+    <div class="modal-body" id="approvalModalBody" style="overflow-y: auto; max-height: 70vh;">
       <!-- Injected -->
     </div>
     <div class="modal-footer" id="approvalModalFooter">

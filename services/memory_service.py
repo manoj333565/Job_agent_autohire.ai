@@ -40,8 +40,10 @@ class MemoryService:
         db_manager: Optional[DatabaseManager] = None,
         cache_path: Optional[str] = None,
         embedding_service: Optional[Any] = None,
+        dry_run: bool = False,
     ):
         self.db = db_manager or DatabaseManager(cfg.DB_PATH)
+        self.dry_run = bool(dry_run)
         data_dir = Path(cfg.DATA_DIR)
         data_dir.mkdir(parents=True, exist_ok=True)
         self.cache_path = Path(cache_path or (data_dir / "mem0_cache.json"))
@@ -91,14 +93,16 @@ class MemoryService:
         key: str,
         content: str,
         category: str = "general",
-        metadata: Optional[Dict[str, Any]] = None
+        metadata: Optional[Dict[str, Any]] = None,
+        sync_cloud: Optional[bool] = None,
     ) -> bool:
         """
         Store or update a cross-session memory entry in SQLite and cache.
         Automatically indexes embeddings for semantic retrieval when available.
+        Skips external Mem0 cloud synchronization during dry-run mode.
         """
         clean_key = str(key).strip().lower()
-        meta = metadata or {}
+        meta = dict(metadata or {})
         meta["updated_at"] = datetime.now().isoformat()
 
         # 1. Persist to SQLite memory_store
@@ -120,9 +124,12 @@ class MemoryService:
         # 3. Optional semantic embedding indexing
         self._embed_memory_if_eligible(clean_key, content, category)
 
-        # 4. Optional Mem0 cloud sync (if enabled)
-        if cfg.USE_MEM0:
+        # 4. Optional Mem0 cloud sync (never perform external cloud sync during dry-run)
+        should_sync = (not self.dry_run) if sync_cloud is None else bool(sync_cloud)
+        if cfg.USE_MEM0 and should_sync:
             self._sync_to_mem0_cloud(clean_key, content, category, meta)
+        elif cfg.USE_MEM0 and not should_sync:
+            logger.debug(f"[MemoryService] Dry-run mode: skipped Mem0 cloud sync for '{clean_key}'.")
 
         return True
 
@@ -173,6 +180,7 @@ class MemoryService:
         metrics: Dict[str, Any],
         errors: Optional[List[str]] = None,
         completed_actions: Optional[List[str]] = None,
+        dry_run: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """
         Save persistent daily summary reflecting actual database records and confirmed operations.
@@ -180,6 +188,7 @@ class MemoryService:
         """
         err_list = errors or []
         act_list = completed_actions or []
+        is_dry = self.dry_run if dry_run is None else bool(dry_run)
 
         # Fetch actual verified database counts to guarantee data accuracy
         actual_db_counts = self.db.get_actual_workflow_counts(run_id=run_id)
@@ -194,8 +203,9 @@ class MemoryService:
         pending = actual_db_counts["pending_approvals"]
         failed = len(err_list) + actual_db_counts["failed_applications"] + actual_db_counts["failed_emails"]
 
+        mode_tag = " [DRY-RUN]" if is_dry else ""
         summary_text = (
-            f"Daily Run {run_id} on {date_str}: {scraped} scraped, {filtered} filtered, "
+            f"Daily Run {run_id}{mode_tag} on {date_str}: {scraped} scraped, {filtered} filtered, "
             f"{scored} scored | Confirmed Applied: {applied}, Confirmed Emailed: {emailed}, "
             f"Pending Approvals: {pending}, Failed: {failed}."
         )
@@ -203,6 +213,7 @@ class MemoryService:
         record = {
             "run_id": run_id,
             "date": date_str,
+            "dry_run": is_dry,
             "total_scraped": scraped,
             "total_filtered": filtered,
             "total_scored": scored,
@@ -224,6 +235,7 @@ class MemoryService:
             content=summary_text,
             category="daily_summary",
             metadata=record,
+            sync_cloud=not is_dry,
         )
 
         # 3. Update pointer to latest summary
@@ -232,9 +244,10 @@ class MemoryService:
             content=summary_text,
             category="daily_summary",
             metadata=record,
+            sync_cloud=not is_dry,
         )
 
-        logger.info(f"[MemoryService] Persistent daily summary recorded for run {run_id}")
+        logger.info(f"[MemoryService] Persistent daily summary recorded for run {run_id} (Dry-Run: {is_dry})")
         return record
 
     def get_recent_daily_summaries(self, limit: int = 5) -> List[Dict[str, Any]]:

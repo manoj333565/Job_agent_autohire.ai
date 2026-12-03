@@ -68,6 +68,7 @@ const state = {
 
 // ── Initialization on DOM Ready ──────────────────────────────────────────────
 document.addEventListener("DOMContentLoaded", () => {
+  initTheme();
   initClock();
   setupNavigation();
   setupKeyboardShortcuts();
@@ -80,6 +81,7 @@ document.addEventListener("DOMContentLoaded", () => {
   loadApplications(1);
   loadApprovalQueue();
   loadDripStats();
+  loadOutreachLogs();
   loadProfile();
   loadSettings();
 
@@ -129,6 +131,7 @@ function setupNavigation() {
     outreach: "tab-outreach",
     profile: "tab-profile",
     logs: "tab-logs",
+    report: "tab-report",
     settings: "tab-settings"
   };
   if (hash && hashToTab[hash]) {
@@ -161,8 +164,9 @@ function switchTab(tabId) {
   if (tabId === "tab-jobfeed") loadJobFeed(state.feedPage);
   if (tabId === "tab-history") loadApplications(state.appsPage);
   if (tabId === "tab-approvals") loadApprovalQueue();
-  if (tabId === "tab-outreach") loadDripStats();
+  if (tabId === "tab-outreach") { loadDripStats(); loadOutreachLogs(); }
   if (tabId === "tab-profile") loadProfile();
+  if (tabId === "tab-report") loadDailyReport(false);
   if (tabId === "tab-settings") loadSettings();
 }
 
@@ -210,7 +214,8 @@ async function loadStats() {
     const dripTotal = data.drip.total_contacts ?? 0;
     setElementText("cardDripProgress", `${dripSent.toLocaleString()} / ${dripTotal.toLocaleString()}`);
     const dripPercent = dripTotal > 0 ? Math.round((dripSent / dripTotal) * 100) : 0;
-    setElementText("cardDripPercentage", `${dripPercent}% Completed (50/day)`);
+    const dailyCap = data.drip.daily_limit ?? 15;
+    setElementText("cardDripPercentage", `${dripPercent}% Completed (${dailyCap}/day)`);
     setElementText("sidebarDripBadge", dripTotal.toLocaleString());
 
     const pendingCnt = data.approval_queue.pending ?? 0;
@@ -651,7 +656,7 @@ async function loadApprovalQueue() {
   );
 
   try {
-    const res = await fetch("/api/approval-queue?status=pending");
+    const res = await fetch("/api/approval-queue?status=pending&limit=200");
     if (!res.ok) return;
 
     const data = await res.json();
@@ -704,6 +709,21 @@ async function loadApprovalQueue() {
            </span>`
         : "";
 
+      const payload = (item.preview_payload && typeof item.preview_payload === "object")
+        ? item.preview_payload
+        : {};
+      const missingPreview = !isJobApplication && (
+        !payload.subject ||
+        !(payload.body_text || payload.body) ||
+        !(payload.recipient_email || payload.to)
+      );
+      const reviewFlagged = Boolean(payload.requires_content_review || payload.review_warning);
+      const warningBadge = reviewFlagged
+        ? `<span class="badge badge-pill" style="background:#FEF3C7; color:#92400E; border:1px solid #F59E0B;">Review Required</span>`
+        : (missingPreview
+          ? `<span class="badge badge-pill" style="background:#FEE2E2; color:#991B1B; border:1px solid #EF4444;">Incomplete Preview</span>`
+          : "");
+
       return `
         <div class="approval-card" id="approval-item-${item.id}">
 
@@ -725,10 +745,11 @@ async function loadApprovalQueue() {
               </span>
 
               <span class="approval-title">
-                ${escapeHtml(item.title)}
+                #${item.id} · ${escapeHtml(item.title)}
               </span>
 
               ${scoreBadge}
+              ${warningBadge}
             </div>
 
             <div class="approval-meta">
@@ -933,7 +954,7 @@ async function loadDripStats() {
     const total = data.total_contacts || 0;
     const remaining = data.remaining || 0;
     const sentToday = data.sent_today || 0;
-    const quota = data.daily_quota || 50;
+    const quota = data.daily_quota || data.daily_limit || 15;
     const percent = data.percentage_complete || 0;
 
     setElementText("dripSentCount", `Sent: ${sent.toLocaleString()}`);
@@ -941,12 +962,184 @@ async function loadDripStats() {
     setElementText("dripDailyQuota", `Today: ${sentToday} / ${quota}`);
     setElementText("dripPercentLabel", `${percent}% Completed (${sent} / ${total})`);
     setElementText("sidebarDripBadge", total.toLocaleString());
-    setElementText("dripTargetLabel", `Target: ${total.toLocaleString()} verified recruiters`);
+    setElementText("dripTargetLabel", `Target: ${(data.verified_contacts ?? 0).toLocaleString()} verified / ${total.toLocaleString()} imported`);
+
+    setElementText("outreachMetricImported", (data.total_imported_contacts ?? total).toLocaleString());
+    setElementText("outreachMetricVerified", (data.verified_contacts ?? 0).toLocaleString());
+    setElementText("outreachMetricAwaitingReview", (data.awaiting_review_contacts ?? 0).toLocaleString());
+    setElementText("outreachMetricInvalid", (data.invalid_contacts ?? 0).toLocaleString());
+    setElementText("outreachMetricAwaitingApproval", (data.messages_awaiting_approval ?? 0).toLocaleString());
+    setElementText("outreachMetricApprovedReady", (data.approved_awaiting_dispatch ?? 0).toLocaleString());
+    setElementText("outreachMetricSent", (data.sent_emails ?? 0).toLocaleString());
+    setElementText("outreachMetricFailed", (data.failed_emails ?? 0).toLocaleString());
+    setElementText("outreachMetricUncertain", (data.uncertain_emails ?? 0).toLocaleString());
+    setElementText("outreachMetricRemainingCap", (data.remaining_daily_capacity ?? quota).toLocaleString());
+
+    const synContacts = data.synthetic_test_contacts || 0;
+    const synEmails = data.synthetic_email_records || 0;
+    setElementText(
+      "outreachAuditNote",
+      `Excludes ${synContacts} synthetic contact(s) and ${synEmails} synthetic email log(s)`
+    );
 
     const fill = document.getElementById("dripProgressFill");
     if (fill) fill.style.width = `${percent}%`;
   } catch (err) {
     console.warn("Failed to load drip stats:", err);
+  }
+}
+
+async function loadOutreachLogs() {
+  const logsBody = document.getElementById("outreachTableBody");
+  const readyBody = document.getElementById("approvedReadyTableBody");
+  if (!logsBody && !readyBody) return;
+
+  try {
+    const res = await fetch("/api/outreach/logs?limit=50");
+    if (!res.ok) return;
+    const data = await res.json();
+    const logs = Array.isArray(data.logs) ? data.logs : [];
+    const approvedReady = Array.isArray(data.approved_ready) ? data.approved_ready : [];
+
+    if (readyBody) {
+      if (approvedReady.length === 0) {
+        readyBody.innerHTML = `<tr><td colspan="6" class="text-center py-4 text-muted">No approved items awaiting dispatch.</td></tr>`;
+      } else {
+        readyBody.innerHTML = approvedReady.map(item => `
+          <tr>
+            <td>#${item.queue_id}</td>
+            <td>${escapeHtml(item.recipient_email || "—")}</td>
+            <td>${escapeHtml(item.company || "—")}</td>
+            <td><span class="badge">${escapeHtml(item.item_type)}</span></td>
+            <td>${escapeHtml(item.subject || item.title || "—")}</td>
+            <td>
+              <button class="btn btn-outline btn-sm mr-1" onclick="openApprovalModal(${item.queue_id})">Preview</button>
+              ${(item.item_type === "drip_email" || item.item_type === "cold_email")
+                ? `<button class="btn btn-primary btn-sm" onclick="dispatchSingleOutreach(${item.queue_id})">Dispatch</button>`
+                : `<span class="text-muted" style="font-size:12px;">Other Queue</span>`}
+            </td>
+          </tr>
+        `).join("");
+      }
+    }
+
+    if (logsBody) {
+      if (logs.length === 0) {
+        logsBody.innerHTML = `<tr><td colspan="6" class="text-center py-4 text-muted">No recent email records.</td></tr>`;
+      } else {
+        logsBody.innerHTML = logs.map(row => {
+          const isSynthetic = Number(row.is_test || 0) === 1;
+          const badgeClass = row.status === "sent"
+            ? "badge-success"
+            : (row.status === "uncertain" ? "badge-warning" : (row.status === "failed" ? "badge-danger" : "badge-secondary"));
+          const testTag = isSynthetic ? ` <span class="badge badge-secondary" title="Synthetic test record excluded from live metrics">TEST</span>` : "";
+          return `
+            <tr>
+              <td>${escapeHtml(row.recipient_email || "—")}${testTag}</td>
+              <td>${escapeHtml(row.company || "—")}</td>
+              <td>${escapeHtml(row.subject || "—")}</td>
+              <td>${escapeHtml(row.email_type || "—")}</td>
+              <td><span class="badge ${badgeClass}">${escapeHtml(row.status || "—")}</span></td>
+              <td>${escapeHtml(row.sent_at || row.created_at || "—")}</td>
+            </tr>
+          `;
+        }).join("");
+      }
+    }
+  } catch (err) {
+    console.warn("Failed to load outreach logs:", err);
+  }
+}
+
+async function dispatchSingleOutreach(queueId) {
+  try {
+    const res = await fetch(`/api/outreach/dispatch/${queueId}`, { method: "POST" });
+    const data = await res.json();
+    if (res.ok) {
+      const st = data.dispatch_result?.status || "processed";
+      showToast(`Outreach item #${queueId}: ${st}`, "success");
+      loadDripStats();
+      loadOutreachLogs();
+      loadStats();
+    } else {
+      showToast(data.message || `Failed to dispatch #${queueId}`, "error");
+    }
+  } catch (err) {
+    showToast("Network error dispatching outreach item.", "error");
+  }
+}
+
+async function dispatchSingleDrip(queueId) {
+  return dispatchSingleOutreach(queueId);
+}
+
+async function dispatchApprovedDripBatch() {
+  const btn = document.getElementById("btnDispatchApprovedDrip");
+  try {
+    const statsRes = await fetch("/api/drip-stats");
+    if (!statsRes.ok) {
+      showToast("Unable to verify approved queue and daily cap before batch dispatch.", "error");
+      return;
+    }
+    const stats = await statsRes.json();
+    const approvedReady = Number(stats.approved_drip_awaiting_dispatch || 0);
+    const pendingApproval = Number(stats.pending_approval_emails || 0);
+    const dailyLimit = Number(stats.daily_limit ?? 15);
+    const sentToday = Number(stats.sent_today ?? 0);
+    const remainingCap = Number(stats.remaining_daily_capacity ?? Math.max(0, dailyLimit - sentToday));
+    const modeLabel = stats.dry_run ? "DRY-RUN (simulated)" : "LIVE GMAIL SEND";
+
+    if (approvedReady <= 0) {
+      showToast(
+        `No approved drip emails ready to dispatch (${pendingApproval} pending item(s) still require human approval).`,
+        "warning"
+      );
+      return;
+    }
+
+    if (remainingCap <= 0) {
+      showToast(
+        `Daily email cap reached (${sentToday}/${dailyLimit}). Cannot dispatch further drip emails today.`,
+        "warning"
+      );
+      return;
+    }
+
+    const dispatchCount = Math.min(approvedReady, remainingCap);
+    const confirmed = window.confirm(
+      `Confirm Drip Batch Dispatch [${modeLabel}]\n\n` +
+      `• Approved emails awaiting dispatch: ${approvedReady}\n` +
+      `• Will attempt now (up to daily cap): ${dispatchCount}\n` +
+      `• Daily quota status: ${sentToday} / ${dailyLimit} sent today (${remainingCap} remaining)\n` +
+      `• Pending items (${pendingApproval}) are NOT approved and will NEVER be dispatched.\n\n` +
+      `Proceed?`
+    );
+    if (!confirmed) return;
+
+    if (btn) btn.disabled = true;
+
+    const res = await fetch("/api/drip/dispatch-approved", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ limit: dispatchCount })
+    });
+    const data = await res.json();
+    if (res.ok) {
+      const s = data.summary || {};
+      showToast(
+        `Batch complete (${data.dry_run ? "DRY-RUN" : "LIVE"}): sent=${s.sent || 0}, simulated=${s.simulated || 0}, uncertain=${s.uncertain || 0}, blocked=${s.blocked || 0}`,
+        "success"
+      );
+      loadDripStats();
+      loadOutreachLogs();
+      loadStats();
+    } else {
+      showToast(data.message || "Batch dispatch error", "error");
+    }
+  } catch (err) {
+    showToast("Network error running approved drip dispatch.", "error");
+  } finally {
+    if (btn) btn.disabled = false;
   }
 }
 
@@ -1538,37 +1731,191 @@ async function openJobDetail(jobHash) {
   }
 }
 
+function sanitizeEmailHtml(rawHtml) {
+  if (!rawHtml || typeof rawHtml !== "string") return "";
+
+  const stripUnsafe = (inputStr) =>
+    String(inputStr)
+      .replace(/<\s*(script|iframe|object|embed|svg|math|link|meta|base|form|input|button|textarea|select|video|audio)\b[^>]*>[\s\S]*?<\/\s*\1\s*>/gi, "")
+      .replace(/<\s*(script|iframe|object|embed|svg|math|link|meta|base|form|input|button|textarea|select|video|audio)\b[^>]*\/?>/gi, "")
+      .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "")
+      .replace(/(href|src|xlink:href)\s*=\s*(?:"\s*(?:javascript|vbscript|data):[^"]*"|'\s*(?:javascript|vbscript|data):[^']*'|(?:javascript|vbscript|data):[^\s>]+)/gi, '$1="#"');
+
+  if (typeof DOMParser === "undefined") {
+    return stripUnsafe(rawHtml);
+  }
+
+  try {
+    const doc = new DOMParser().parseFromString(stripUnsafe(rawHtml), "text/html");
+    const blockedTags = new Set([
+      "SCRIPT", "IFRAME", "OBJECT", "EMBED", "SVG", "MATH", "LINK", "META",
+      "BASE", "FORM", "INPUT", "BUTTON", "TEXTAREA", "SELECT", "VIDEO", "AUDIO"
+    ]);
+
+    Array.from(doc.body.querySelectorAll("*")).forEach(el => {
+      if (blockedTags.has(el.tagName)) {
+        el.remove();
+        return;
+      }
+      Array.from(el.attributes).forEach(attr => {
+        const attrName = attr.name.toLowerCase();
+        const attrVal = (attr.value || "").trim();
+        if (attrName.startsWith("on") || attrName === "srcdoc") {
+          el.removeAttribute(attr.name);
+          return;
+        }
+        if ((attrName === "href" || attrName === "src" || attrName === "xlink:href") &&
+            /^(javascript|vbscript|data):/i.test(attrVal.replace(/[\u0000-\u0020]+/g, ""))) {
+          el.setAttribute(attr.name, "#");
+        }
+      });
+    });
+
+    return doc.body.innerHTML;
+  } catch (err) {
+    return escapeHtml(rawHtml);
+  }
+}
+
 async function openApprovalModal(itemId) {
   try {
-    const res = await fetch(`/api/approval-queue?status=pending`);
+    const res = await fetch(`/api/approval-queue/${encodeURIComponent(itemId)}`);
     const data = await res.json();
-    const item = (data.items || []).find(i => i.id === itemId);
-    if (!item) return;
+    const item = res.ok ? data.item : null;
+    if (!item) {
+      showToast((data && data.message) || `Unable to load approval item #${itemId}.`, "error");
+      return;
+    }
 
-    document.getElementById("approvalModalTitle").textContent = `Review: ${item.title}`;
+    const payload = (item.preview_payload && typeof item.preview_payload === "object")
+      ? item.preview_payload
+      : {};
+    const isEmailItem = item.item_type === "drip_email" || item.item_type === "cold_email";
+
+    const recipientName = payload.recipient_name || "";
+    const recipientEmail = payload.recipient_email || payload.to || "";
+    const company = payload.company || item.company || "";
+    const hrDesignation = payload.recipient_designation || payload.designation || "";
+    const targetRole = payload.target_role || payload.role || payload.title || "";
+    const emailSubject = payload.subject || "";
+    const bodyText = payload.body_text || payload.body || "";
+    const rawBodyHtml = payload.body_html || "";
+    const sanitizedHtml = rawBodyHtml ? sanitizeEmailHtml(rawBodyHtml) : "";
+
+    const att = item.attachment_info || null;
+    let attachmentLabel = "Not specified";
+    if (att) {
+      const sizeKb = att.size_bytes ? `${(att.size_bytes / 1024).toFixed(1)} KB` : "0 KB";
+      if (att.exists && att.is_pdf) {
+        attachmentLabel = `${att.filename} (${att.path}) — Verified PDF (${sizeKb})`;
+      } else if (att.exists) {
+        attachmentLabel = `${att.filename} (${att.path}) — Warning: file is not a valid PDF (${sizeKb})`;
+      } else {
+        attachmentLabel = `${att.path || "data/resume.pdf"} — Missing on disk`;
+      }
+    } else if (payload.attachment_path) {
+      attachmentLabel = String(payload.attachment_path);
+    }
+
+    const missingFields = [];
+    if (isEmailItem) {
+      if (!recipientEmail) missingFields.push("recipient_email");
+      if (!emailSubject) missingFields.push("subject");
+      if (!bodyText && !rawBodyHtml) missingFields.push("body_text / body_html");
+    }
+
+    const hasMissingPreview = Boolean(item.preview_parse_error) || missingFields.length > 0;
+    const reviewWarning = payload.review_warning || (payload.requires_content_review ? item.reviewer_notes : "");
+
+    const statusColors = {
+      pending: "background:#FEF3C7; color:#92400E;",
+      approved: "background:#DCFCE7; color:#166534;",
+      rejected: "background:#FEE2E2; color:#991B1B;",
+      quarantined: "background:#F1F5F9; color:#475569;"
+    };
+    const statusStyle = statusColors[item.status] || "background:#E2E8F0; color:#334155;";
+
+    document.getElementById("approvalModalTitle").textContent = `Queue #${item.id} — ${item.title || "Approval Review"}`;
     const body = document.getElementById("approvalModalBody");
 
+    const missingBannerHtml = hasMissingPreview ? `
+      <div style="background:#FEF2F2; border:1px solid #FCA5A5; color:#991B1B; padding:10px 12px; border-radius:8px; font-size:12.5px; margin-bottom:12px;">
+        <strong>Warning — Incomplete Preview Data:</strong>
+        ${item.preview_parse_error
+          ? "Preview JSON could not be parsed."
+          : `Missing fields in preview_payload: ${escapeHtml(missingFields.join(", "))}.`}
+        No placeholder email content has been generated; inspect source records before approving.
+      </div>
+    ` : "";
+
+    const reviewBannerHtml = reviewWarning ? `
+      <div style="background:#FFFBEB; border:1px solid #FCD34D; color:#92400E; padding:10px 12px; border-radius:8px; font-size:12.5px; margin-bottom:12px;">
+        <strong>Human Content Review Flagged:</strong> ${escapeHtml(reviewWarning)}
+      </div>
+    ` : "";
+
+    const notesBannerHtml = (!reviewWarning && item.reviewer_notes) ? `
+      <div style="background:#F8FAFC; border:1px solid #CBD5E1; color:#334155; padding:8px 12px; border-radius:8px; font-size:12px; margin-bottom:12px;">
+        <strong>Reviewer Notes:</strong> ${escapeHtml(item.reviewer_notes)}
+      </div>
+    ` : "";
+
     body.innerHTML = `
-      <div class="mb-3">
-        <strong>Target:</strong> ${escapeHtml(item.company)} (${item.item_type})
+      ${missingBannerHtml}
+      ${reviewBannerHtml}
+      ${notesBannerHtml}
+      <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:10px; margin-bottom:14px; background:#F8FAFC; border:1px solid #E2E8F0; padding:12px; border-radius:8px; font-size:12.5px;">
+        <div><strong>Queue ID:</strong> #${escapeHtml(String(item.id))} (${escapeHtml(item.item_type || "unknown")})</div>
+        <div><strong>Approval Status:</strong> <span style="padding:2px 8px; border-radius:999px; font-weight:600; ${statusStyle}">${escapeHtml(item.status || "unknown")}</span></div>
+        <div><strong>Recipient Name:</strong> ${escapeHtml(recipientName || "Not provided")}</div>
+        <div><strong>Recipient Email:</strong> ${escapeHtml(recipientEmail || "Missing")}</div>
+        <div><strong>Company:</strong> ${escapeHtml(company || "Not provided")}</div>
+        <div><strong>HR Designation:</strong> ${escapeHtml(hrDesignation || "Not provided")}</div>
+        <div><strong>Target Job Role:</strong> ${escapeHtml(targetRole || "Not provided")}</div>
+        <div><strong>Resume Attachment:</strong> ${escapeHtml(attachmentLabel)}</div>
       </div>
-      <div class="mb-3">
-        <strong>Candidate Name:</strong> Manoj Kumar Mandal
-      </div>
-      <div class="mb-3">
-        <strong>Draft Summary & Pitch:</strong>
-        <div style="background:#F8FAFC; border:1px solid #E2E8F0; padding:12px; border-radius:8px; font-size:12.5px; white-space:pre-wrap;">
-          ${escapeHtml(item.details)}
+
+      <div class="mb-3" style="font-size:13px;">
+        <strong>Complete Email Subject:</strong>
+        <div style="background:#F8FAFC; border:1px solid #E2E8F0; padding:8px 12px; border-radius:8px; margin-top:4px; font-weight:600; color:#0F172A;">
+          ${emailSubject ? escapeHtml(emailSubject) : '<span style="color:#B91C1C;">Missing subject in preview_payload</span>'}
         </div>
+      </div>
+
+      <div class="mb-3" style="font-size:13px;">
+        <strong>Complete Plain-Text Email Body:</strong>
+        <pre style="background:#F8FAFC; border:1px solid #E2E8F0; padding:12px; border-radius:8px; margin-top:4px; font-size:12.5px; line-height:1.5; white-space:pre-wrap; word-break:break-word; max-height:240px; overflow-y:auto; font-family:inherit; color:#1E293B;">${bodyText ? escapeHtml(bodyText) : escapeHtml(item.details || "No plain-text email body present in preview_payload.")}</pre>
+      </div>
+
+      <div class="mb-2" style="font-size:13px;">
+        <strong>HTML Preview (Safely Rendered, Scripts Blocked):</strong>
+        ${sanitizedHtml
+          ? `<iframe id="approvalHtmlPreviewFrame" sandbox="" referrerpolicy="no-referrer" title="Sandboxed Email HTML Preview" style="width:100%; height:260px; border:1px solid #CBD5E1; border-radius:8px; background:#FFFFFF; margin-top:6px;"></iframe>`
+          : `<div style="background:#F8FAFC; border:1px solid #E2E8F0; padding:10px 12px; border-radius:8px; margin-top:4px; color:#64748B; font-size:12.5px;">No HTML body present in preview_payload.</div>`
+        }
       </div>
     `;
 
+    if (sanitizedHtml) {
+      const iframe = document.getElementById("approvalHtmlPreviewFrame");
+      if (iframe) {
+        iframe.srcdoc = `<!doctype html><html><head><meta charset="utf-8"><style>body{margin:14px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif;font-size:13px;color:#1e293b;}</style></head><body>${sanitizedHtml}</body></html>`;
+      }
+    }
+
     const footer = document.getElementById("approvalModalFooter");
-    footer.innerHTML = `
-      <button class="btn btn-outline" onclick="closeModal('approvalReviewModal')">Cancel</button>
-      <button class="btn btn-danger" onclick="decideApproval(${item.id}, 'rejected'); closeModal('approvalReviewModal');">Reject Draft</button>
-      <button class="btn btn-success" onclick="decideApproval(${item.id}, 'approved'); closeModal('approvalReviewModal');">Approve for Dispatch</button>
-    `;
+    if (item.status === "pending") {
+      footer.innerHTML = `
+        <button class="btn btn-outline" onclick="closeModal('approvalReviewModal')">Cancel</button>
+        <button class="btn btn-danger" onclick="decideApproval(${item.id}, 'rejected'); closeModal('approvalReviewModal');">Reject Draft</button>
+        <button class="btn btn-success" onclick="decideApproval(${item.id}, 'approved'); closeModal('approvalReviewModal');">Approve for Dispatch</button>
+      `;
+    } else {
+      footer.innerHTML = `
+        <span style="font-size:12.5px; color:#64748B; margin-right:auto;">Read-only view (status: ${escapeHtml(item.status || "unknown")})</span>
+        <button class="btn btn-outline" onclick="closeModal('approvalReviewModal')">Close</button>
+      `;
+    }
 
     openModal("approvalReviewModal");
   } catch (err) {
@@ -1631,4 +1978,64 @@ function showToast(message, type = "info") {
     toast.style.opacity = "0";
     setTimeout(() => toast.remove(), 300);
   }, 3500);
+}
+
+// ── Theme Toggle (Dark / Light Mode) ─────────────────────────────────────────
+function initTheme() {
+  const savedTheme = localStorage.getItem("autohire_theme") || "light";
+  applyTheme(savedTheme);
+}
+
+function applyTheme(theme) {
+  const isDark = theme === "dark";
+  document.documentElement.setAttribute("data-theme", isDark ? "dark" : "light");
+  const iconEl = document.getElementById("themeToggleIcon");
+  const labelEl = document.getElementById("themeToggleLabel");
+  if (iconEl) iconEl.textContent = isDark ? "☀️" : "🌙";
+  if (labelEl) labelEl.textContent = isDark ? "Light" : "Dark";
+}
+
+function toggleDarkMode() {
+  const current = document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
+  const next = current === "dark" ? "light" : "dark";
+  localStorage.setItem("autohire_theme", next);
+  applyTheme(next);
+}
+
+// ── Inline Daily HTML Executive Report Loader ────────────────────────────────
+async function loadDailyReport(refresh = false) {
+  const metaEl = document.getElementById("dailyReportMeta");
+  const placeholderEl = document.getElementById("dailyReportPlaceholder");
+  const frameEl = document.getElementById("dailyReportFrame");
+
+  try {
+    if (placeholderEl) {
+      placeholderEl.style.display = "block";
+      placeholderEl.textContent = refresh
+        ? "Generating fresh safe preview report..."
+        : "Loading latest daily executive report...";
+    }
+    const url = refresh ? "/api/report/latest?refresh=1" : "/api/report/latest";
+    const res = await fetch(url);
+    const data = await res.json();
+    if (!res.ok || data.status !== "success") {
+      throw new Error(data.message || "Could not load daily report.");
+    }
+
+    if (metaEl) {
+      metaEl.textContent = `Report Date: ${data.date || "Today"} · File: ${data.filename || "daily_report.html"} · Generated: ${formatRelativeTime(data.generated_at)}`;
+    }
+    if (frameEl) {
+      frameEl.srcdoc = data.html_content || "<p>No report content available.</p>";
+      frameEl.style.display = "block";
+    }
+    if (placeholderEl) placeholderEl.style.display = "none";
+    if (refresh) showToast("Daily HTML report preview refreshed.", "success");
+  } catch (err) {
+    if (placeholderEl) {
+      placeholderEl.style.display = "block";
+      placeholderEl.textContent = `Failed to load daily report: ${err.message}`;
+    }
+    if (frameEl) frameEl.style.display = "none";
+  }
 }

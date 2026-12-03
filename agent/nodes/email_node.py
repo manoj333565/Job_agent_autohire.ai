@@ -77,7 +77,7 @@ def email_outreach_node(state: AgentState) -> Dict[str, Any]:
     )
 
     daily_sent = db.get_daily_sent_email_count()
-    max_daily = getattr(cfg, "MAX_EMAILS_PER_DAY", 25)
+    max_daily = getattr(cfg, "MAX_EMAILS_PER_DAY", 15)
     remaining_quota = max(0, max_daily - daily_sent)
 
     if remaining_quota <= 0:
@@ -190,6 +190,26 @@ def email_outreach_node(state: AgentState) -> Dict[str, Any]:
                 "status": "failed",
                 "notes": f"Outreach processing error: {e}",
             })
+
+    # 4. In explicit live mode (dry_run=False), dispatch approved drip_email items up to remaining daily quota
+    if not dry_run:
+        try:
+            from services.drip_service import DripService
+            can_send, _ = db.can_send_email()
+            if can_send:
+                drip_service = DripService(db_manager=db, dry_run=dry_run, require_approval=require_approval)
+                drip_summary = drip_service.dispatch_approved_batch()
+                for d_item in drip_summary.get("results", []):
+                    emailed_results.append({
+                        "company": d_item.get("company", "Company"),
+                        "title": d_item.get("role", "HR Drip"),
+                        "status": d_item.get("status", "unknown"),
+                        "recipient": d_item.get("recipient"),
+                        "queue_id": d_item.get("queue_id"),
+                        "notes": "Approved drip outreach processed via DripService.",
+                    })
+        except Exception as e:
+            logger.exception(f"[EmailNode] Approved drip batch dispatch error: {e}")
 
     log_entry = (
         f"Recruiter Outreach: {len(emailed_results)} opportunities processed "

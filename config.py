@@ -62,8 +62,15 @@ GEMINI_FALLBACK_MODELS = []
 
 
 # ── Gmail Configuration ──────────────────────────────────────────────────────
+def normalize_gmail_app_password(raw_password: str) -> str:
+    """Strip formatting spaces/whitespace from Gmail App Passwords without logging."""
+    if not raw_password:
+        return ""
+    return "".join(str(raw_password).split())
+
+
 GMAIL_ADDRESS = os.getenv("GMAIL_ADDRESS", "").strip()
-GMAIL_APP_PASSWORD = os.getenv("GMAIL_APP_PASSWORD", "").strip()
+GMAIL_APP_PASSWORD = normalize_gmail_app_password(os.getenv("GMAIL_APP_PASSWORD", ""))
 PERSONAL_EMAIL = os.getenv("PERSONAL_EMAIL", "").strip()
 
 # ── Safety & Rate Limits ─────────────────────────────────────────────────────
@@ -78,9 +85,9 @@ REQUIRE_HUMAN_APPROVAL = _parse_bool(os.getenv("REQUIRE_HUMAN_APPROVAL", "True")
 
 MAX_APPLY_PER_DAY = int(os.getenv("MAX_APPLY_PER_DAY", 30))
 MAX_APPLICATIONS_PER_DAY = MAX_APPLY_PER_DAY
-MAX_EMAIL_PER_DAY = int(os.getenv("MAX_EMAIL_PER_DAY", 25))
-MAX_EMAILS_PER_DAY = MAX_EMAIL_PER_DAY
-DAILY_DRIP_LIMIT = int(os.getenv("DAILY_DRIP_LIMIT", 50))
+MAX_EMAILS_PER_DAY = int(os.getenv("MAX_EMAILS_PER_DAY", os.getenv("MAX_EMAIL_PER_DAY", 15)))
+MAX_EMAIL_PER_DAY = MAX_EMAILS_PER_DAY
+DAILY_DRIP_LIMIT = int(os.getenv("DAILY_DRIP_LIMIT", 15))
 EMAIL_DELAY_SECONDS = int(os.getenv("EMAIL_DELAY_SECONDS", 20))
 MATCH_SCORE_THRESHOLD = float(os.getenv("MATCH_SCORE_THRESHOLD", 7.0))
 
@@ -236,4 +243,16 @@ CANDIDATE_EDUCATION = CANDIDATE_PROFILE.get("education", {})
 CANDIDATE_PROJECTS = CANDIDATE_PROFILE.get("projects", [])
 CANDIDATE_EXPERIENCE = CANDIDATE_PROFILE.get("experience", [])
 CANDIDATE_CERTIFICATIONS = CANDIDATE_PROFILE.get("certifications", [])
+
+# Optional .env overrides for scraper search keywords and locations
+_env_keywords = os.getenv("SEARCH_KEYWORDS", "").strip()
+SEARCH_KEYWORDS = (
+    [k.strip() for k in _env_keywords.split(",") if k.strip()]
+    if _env_keywords else list(TARGET_ROLES)
+)
+_env_locations = os.getenv("SEARCH_LOCATIONS", "").strip()
+SEARCH_LOCATIONS = (
+    [loc.strip() for loc in _env_locations.split(",") if loc.strip()]
+    if _env_locations else list(PREFERRED_LOCATIONS)
+)
 

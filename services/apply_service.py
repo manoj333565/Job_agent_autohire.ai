@@ -171,7 +171,7 @@ class ApplyService:
         else:
             return False, "REJECT_INVALID_INPUT: Expected job URL, hash, or dictionary"
 
-        if not job_hash:
+        if not self.db.is_valid_job_hash(job_hash):
             return False, "REJECT_NO_HASH: Invalid or missing job hash"
 
         with self.db._get_conn() as conn:
@@ -731,7 +731,8 @@ class ApplyService:
             }
 
         # 4. Route unsupported or protected portals requiring manual action to cold email staging
-        if result.get("status") == "manual_required":
+        # Never perform live DNS MX lookups or stage cold emails during dry-run.
+        if not self.dry_run and result.get("status") == "manual_required":
             cold_email_qid = self.route_unsupported_to_cold_email(
                 job,
                 score=float(job.get("relevance_score") or job.get("score") or 0.0)
@@ -862,20 +863,22 @@ class ApplyService:
                 )
                 continue
 
-            job_hash = item.get("reference_id")
-            if not job_hash:
+            job_url = (preview.get("job_url") or preview.get("url") or "").strip()
+            job_hash = (preview.get("job_hash") or item.get("reference_id") or "").strip()
+            if not self.db.is_valid_job_hash(job_hash):
                 logger.warning(
-                    "[ApplyService] Missing job reference for queue item %s.",
+                    "[ApplyService] Invalid or missing job reference for queue item %s.",
                     queue_id,
                 )
                 continue
 
             job_data = {
                 "job_hash": job_hash,
-                "title": item.get("title"),
-                "company": item.get("company"),
+                "title": preview.get("title") or preview.get("job_title") or item.get("title"),
+                "company": preview.get("company") or preview.get("company_name") or item.get("company"),
                 "portal": preview.get("portal", "direct"),
-                "job_url": preview.get("job_url", ""),
+                "job_url": job_url,
+                "url": job_url,
                 "description": preview.get("description", ""),
             }
 

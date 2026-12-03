@@ -49,6 +49,8 @@ class BaseScraper(ABC):
         self.timeout = timeout_seconds
         self.mock_mode = mock_mode
         self.last_error: Optional[str] = None
+        self.last_status: str = "idle"
+        self.last_status_reason: Optional[str] = None
 
     def get_random_headers(self) -> Dict[str, str]:
         """Return human-like HTTP request headers."""
@@ -260,20 +262,36 @@ class BaseScraper(ABC):
         Ensures a single portal crash never breaks the agent workflow.
         """
         self.last_error = None
+        self.last_status = "idle"
+        self.last_status_reason = None
         if self.mock_mode:
             logger.info(f"[{self.name.upper()}] Running in offline/mock mode.")
-            return self.get_mock_jobs(count=min(max_jobs, 10))
+            jobs = self.get_mock_jobs(count=min(max_jobs, 10))
+            self.last_status = "success" if jobs else "empty"
+            return jobs
 
         start_time = time.time()
         try:
             logger.info(f"[{self.name.upper()}] Starting scrape (timeout: {self.timeout}s)...")
             jobs = self.scrape(max_jobs=max_jobs)
             elapsed = time.time() - start_time
-            logger.info(f"[{self.name.upper()}] Successfully scraped {len(jobs)} jobs in {elapsed:.1f}s.")
+            if self.last_status == "protected_unavailable":
+                logger.warning(
+                    f"[{self.name.upper()}] Protected/unavailable after {elapsed:.1f}s "
+                    f"(0 jobs retrieved): {self.last_status_reason or 'site access restricted'}."
+                )
+            elif len(jobs) == 0:
+                self.last_status = "empty"
+                logger.info(f"[{self.name.upper()}] Completed in {elapsed:.1f}s with 0 jobs returned.")
+            else:
+                self.last_status = "success"
+                logger.info(f"[{self.name.upper()}] Successfully scraped {len(jobs)} jobs in {elapsed:.1f}s.")
             return jobs
         except Exception as e:
             elapsed = time.time() - start_time
             self.last_error = str(e)
+            self.last_status = "failed"
+            self.last_status_reason = str(e)
             logger.warning(
                 f"[{self.name.upper()}] Scrape encountered error after {elapsed:.1f}s: {e}. "
                 f"Returning 0 jobs (zero mock/fixture data returned in live mode)."

@@ -39,6 +39,12 @@ def filter_jobs_node(state: AgentState) -> Dict[str, Any]:
 
     # Also persist passed new jobs into applications table so they have DB tracking records
     for job in passed:
+        job_url = (job.get("job_url") or job.get("url") or "").strip()
+        if job_url and not job.get("job_hash"):
+            job["job_hash"] = db.make_job_hash(job_url)
+        if not job.get("job_hash"):
+            logger.warning(f"[FilterNode] Skipping persistence for '{job.get('title')}': missing job_hash/URL.")
+            continue
         try:
             db.add_job(job)
         except Exception as e:

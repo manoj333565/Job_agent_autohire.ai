@@ -10,6 +10,7 @@ import time
 import logging
 from typing import List, Dict, Any, Optional, Set
 
+import config as cfg
 from scrapers.base_scraper import BaseScraper
 from scrapers.remoteok_scraper import RemoteOKScraper
 from scrapers.weworkremotely_scraper import WeWorkRemotelyScraper
@@ -18,6 +19,7 @@ from scrapers.wellfound_scraper import WellfoundScraper
 from scrapers.linkedin_scraper import LinkedInScraper
 from scrapers.naukri_scraper import NaukriScraper
 from scrapers.ats_scraper import AtsScraper
+from scrapers.tavily_scraper import TavilyJobScraper
 
 logger = logging.getLogger("CareerPilot.ScraperEngine")
 
@@ -29,6 +31,7 @@ PORTAL_SOURCE_TYPES = {
     "linkedin": "browser",
     "naukri": "browser",
     "ats": "api",
+    "tavily": "ai_search",
 }
 
 
@@ -46,7 +49,7 @@ def normalize_string_key(s: Optional[str]) -> str:
 class ScraperEngine:
     """Master multi-portal scraping and deduplication engine."""
 
-    def __init__(self, mock_mode: bool = False):
+    def __init__(self, mock_mode: bool = False, include_tavily: Optional[bool] = None):
         self.mock_mode = mock_mode
         self.scrapers: Dict[str, BaseScraper] = {
             "remoteok": RemoteOKScraper(mock_mode=mock_mode),
@@ -57,6 +60,13 @@ class ScraperEngine:
             "naukri": NaukriScraper(mock_mode=mock_mode),
             "ats": AtsScraper(mock_mode=mock_mode),
         }
+        use_tavily = (
+            include_tavily
+            if include_tavily is not None
+            else (not mock_mode and bool(getattr(cfg, "USE_TAVILY", False)))
+        )
+        if use_tavily:
+            self.scrapers["tavily"] = TavilyJobScraper(mock_mode=mock_mode)
 
     def deduplicate_jobs(
         self,
@@ -151,6 +161,9 @@ class ScraperEngine:
         all_collected_jobs: List[Dict[str, Any]] = []
         portal_stats = {}
         errors = []
+        successful_portals = []
+        unavailable_portals = []
+        failed_portals = []
 
         for portal_name in targets:
             scraper = self.scrapers[portal_name]
@@ -162,46 +175,76 @@ class ScraperEngine:
                 elapsed = round(time.time() - start_time, 2)
 
                 all_collected_jobs.extend(portal_jobs)
-                
+
                 # Check whether scraper recorded an unhandled internal failure
                 scraper_err = getattr(scraper, "last_error", None)
+                scraper_status = getattr(scraper, "last_status", "idle")
+                scraper_reason = getattr(scraper, "last_status_reason", None)
+
                 if scraper_err:
-                    status_label = "failed"
                     err_msg = f"{portal_name.upper()} scraper failed: {scraper_err}"
                     errors.append(err_msg)
+                    failed_portals.append(portal_name)
                     portal_stats[portal_name] = {
                         "status": "failed",
                         "jobs_found": 0,
                         "elapsed_seconds": elapsed,
                         "source_type": src_type,
-                        "error": scraper_err
+                        "error": scraper_err,
+                        "reason": scraper_reason or scraper_err,
                     }
                     logger.warning(f"[{portal_name.upper()}] Result: failed ({scraper_err})")
-                else:
-                    status_label = "success"
-                    if len(portal_jobs) == 0:
-                        status_label = "PROTECTED / UNAVAILABLE" if portal_name in ("wellfound", "naukri", "linkedin") else "empty"
-
+                elif len(portal_jobs) == 0 and (
+                    scraper_status == "protected_unavailable"
+                    or portal_name in ("wellfound", "naukri", "linkedin")
+                ):
+                    unavailable_portals.append(portal_name)
+                    reason_text = scraper_reason or "Protected or unavailable (0 jobs)"
                     portal_stats[portal_name] = {
-                        "status": status_label,
+                        "status": "PROTECTED / UNAVAILABLE",
+                        "jobs_found": 0,
+                        "elapsed_seconds": elapsed,
+                        "source_type": src_type,
+                        "error": None,
+                        "reason": reason_text,
+                    }
+                    logger.warning(f"[{portal_name.upper()}] Result: PROTECTED / UNAVAILABLE ({reason_text}, {elapsed}s)")
+                elif len(portal_jobs) == 0:
+                    unavailable_portals.append(portal_name)
+                    portal_stats[portal_name] = {
+                        "status": "empty",
+                        "jobs_found": 0,
+                        "elapsed_seconds": elapsed,
+                        "source_type": src_type,
+                        "error": None,
+                        "reason": scraper_reason or "0 listings returned",
+                    }
+                    logger.info(f"[{portal_name.upper()}] Result: empty (0 raw jobs, {elapsed}s)")
+                else:
+                    successful_portals.append(portal_name)
+                    portal_stats[portal_name] = {
+                        "status": "success",
                         "jobs_found": len(portal_jobs),
                         "elapsed_seconds": elapsed,
                         "source_type": src_type,
-                        "error": None
+                        "error": None,
+                        "reason": None,
                     }
-                    logger.info(f"[{portal_name.upper()}] Result: {status_label} ({len(portal_jobs)} raw jobs, {elapsed}s)")
+                    logger.info(f"[{portal_name.upper()}] Result: success ({len(portal_jobs)} raw jobs, {elapsed}s)")
 
             except Exception as e:
                 elapsed = round(time.time() - start_time, 2)
                 err_msg = f"{portal_name.upper()} scraper failed: {e}"
                 logger.error(f"❌ {err_msg}")
                 errors.append(err_msg)
+                failed_portals.append(portal_name)
                 portal_stats[portal_name] = {
                     "status": "failed",
                     "jobs_found": 0,
                     "elapsed_seconds": elapsed,
                     "source_type": src_type,
-                    "error": str(e)
+                    "error": str(e),
+                    "reason": str(e),
                 }
 
         # Multi-level deduplication across all portals
@@ -210,12 +253,17 @@ class ScraperEngine:
 
         logger.info(
             f"ScraperEngine Summary: {len(all_collected_jobs)} scraped -> "
-            f"{len(unique_jobs)} unique ({dedup_res['duplicates_filtered']} duplicates filtered)."
+            f"{len(unique_jobs)} unique ({dedup_res['duplicates_filtered']} duplicates filtered) | "
+            f"Portals active: {len(successful_portals)}/{len(targets)} "
+            f"(unavailable/protected: {unavailable_portals or 'none'}, failed: {failed_portals or 'none'})."
         )
 
         return {
             "raw_jobs": unique_jobs,
             "portal_stats": portal_stats,
+            "successful_portals": successful_portals,
+            "unavailable_portals": unavailable_portals,
+            "failed_portals": failed_portals,
             "total_scraped": len(all_collected_jobs),
             "total_unique": len(unique_jobs),
             "duplicates_filtered": dedup_res["duplicates_filtered"],

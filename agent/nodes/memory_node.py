@@ -32,7 +32,7 @@ def load_memory_node(state: AgentState) -> Dict[str, Any]:
     logger.info(f"[MemoryNode] Initializing run {run_id} (Dry-run: {dry_run})...")
 
     db = DatabaseManager(cfg.DB_PATH)
-    memory_service = MemoryService(db_manager=db)
+    memory_service = MemoryService(db_manager=db, dry_run=dry_run)
 
     # 1. Record run start in agent_runs table
     try:
@@ -77,10 +77,11 @@ def save_memory_node(state: AgentState) -> Dict[str, Any]:
     """
     run_id = state.get("run_id", "default_run")
     run_date = state.get("run_date") or datetime.now().strftime("%Y-%m-%d")
-    logger.info(f"[MemoryNode] Persisting cross-session memory for run {run_id}...")
+    dry_run = bool(state.get("dry_run", True))
+    logger.info(f"[MemoryNode] Persisting cross-session memory for run {run_id} (Dry-Run: {dry_run})...")
 
     db = DatabaseManager(cfg.DB_PATH)
-    memory_service = MemoryService(db_manager=db)
+    memory_service = MemoryService(db_manager=db, dry_run=dry_run)
 
     metrics = {
         "total_scraped": len(state.get("raw_jobs", [])),
@@ -118,6 +119,7 @@ def save_memory_node(state: AgentState) -> Dict[str, Any]:
         metrics=metrics,
         errors=errors,
         completed_actions=completed_actions,
+        dry_run=dry_run,
     )
 
     # 2. Maintain legacy last_run_summary key for backward compatibility

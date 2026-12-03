@@ -42,9 +42,44 @@ class EmbeddingService:
         self._cached_profile_hash: Optional[str] = None
         self._cached_profile_embedding: Optional[np.ndarray] = None
 
-        # Model instance (lazy loaded)
+        # Model instance and explicit availability state (lazy loaded)
         self._model = None
         self._model_initialized = False
+        self.available: bool = False
+        self.fallback_reason: Optional[str] = None if self.enabled else "disabled_by_config"
+
+    def is_available(self) -> bool:
+        """Return True only when embedding scoring is enabled and the model is loaded."""
+        return self._ensure_model()
+
+    def get_effective_weights(self) -> Dict[str, Any]:
+        """
+        Return the actual scoring weights in effect based on model availability.
+        Never claims hybrid weights are active when embeddings are disabled or missing.
+        """
+        if self.enabled and self._model is not None:
+            return {
+                "hybrid_active": True,
+                "primary_weight": self.llm_weight,
+                "embedding_weight": self.embedding_weight,
+                "reason": None,
+            }
+        return {
+            "hybrid_active": False,
+            "primary_weight": 1.0,
+            "embedding_weight": 0.0,
+            "reason": self.fallback_reason or "embedding_unavailable",
+        }
+
+    def get_status(self) -> Dict[str, Any]:
+        """Return structured diagnostics for embedding service availability."""
+        return {
+            "enabled": self.enabled,
+            "initialized": self._model_initialized,
+            "available": self.available,
+            "model_name": self.model_name,
+            **self.get_effective_weights(),
+        }
 
     def _ensure_model(self) -> bool:
         """
@@ -52,6 +87,8 @@ class EmbeddingService:
         Returns True if model is loaded and ready, False otherwise.
         """
         if not self.enabled:
+            self.available = False
+            self.fallback_reason = "disabled_by_config"
             return False
 
         if self._model_initialized:
@@ -75,17 +112,30 @@ class EmbeddingService:
                 # Fallback to standard initialization if local_files_only kwarg is unsupported
                 self._model = SentenceTransformer(self.model_name)
 
+            self.available = True
+            self.fallback_reason = None
             logger.info(
                 f"[EmbeddingService] Successfully loaded SentenceTransformer model '{self.model_name}' "
-                f"(Weights: LLM={self.llm_weight}, Emb={self.embedding_weight})"
+                f"(Weights: Primary={self.llm_weight}, Emb={self.embedding_weight})"
             )
             return True
+        except ModuleNotFoundError as e:
+            self._model = None
+            self.available = False
+            self.fallback_reason = f"missing_dependency:{e.name or 'sentence_transformers'}"
+            logger.warning(
+                f"[EmbeddingService] Dependency '{e.name or 'sentence_transformers'}' is not installed. "
+                f"Hybrid embedding scoring is DISABLED (effective weights: Primary=1.0, Embedding=0.0)."
+            )
+            return False
         except Exception as e:
+            self._model = None
+            self.available = False
+            self.fallback_reason = f"model_load_failed:{type(e).__name__}"
             logger.warning(
                 f"[EmbeddingService] Could not load SentenceTransformer model '{self.model_name}': {e}. "
-                f"Gracefully disabling embedding scoring (LLM score will be used 100%)."
+                f"Hybrid embedding scoring is DISABLED (effective weights: Primary=1.0, Embedding=0.0)."
             )
-            self._model = None
             return False
 
     def encode_text(self, text: str) -> Optional[np.ndarray]:

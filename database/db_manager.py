@@ -118,6 +118,24 @@ class DatabaseManager:
                 conn.execute("ALTER TABLE pdf_hr_outreach ADD COLUMN follow_up_date TEXT;")
             if "reply_status" not in hr_cols:
                 conn.execute("ALTER TABLE pdf_hr_outreach ADD COLUMN reply_status TEXT DEFAULT 'pending';")
+            if "historical_status" not in hr_cols:
+                conn.execute("ALTER TABLE pdf_hr_outreach ADD COLUMN historical_status TEXT;")
+            if "verification_status" not in hr_cols:
+                conn.execute("ALTER TABLE pdf_hr_outreach ADD COLUMN verification_status TEXT NOT NULL DEFAULT 'unverified';")
+            if "validation_notes" not in hr_cols:
+                conn.execute("ALTER TABLE pdf_hr_outreach ADD COLUMN validation_notes TEXT DEFAULT '';")
+            if "is_test" not in hr_cols:
+                conn.execute("ALTER TABLE pdf_hr_outreach ADD COLUMN is_test INTEGER NOT NULL DEFAULT 0;")
+            if "record_origin" not in hr_cols:
+                conn.execute("ALTER TABLE pdf_hr_outreach ADD COLUMN record_origin TEXT NOT NULL DEFAULT 'historical_import';")
+            if "queue_id" not in hr_cols:
+                conn.execute("ALTER TABLE pdf_hr_outreach ADD COLUMN queue_id INTEGER;")
+            if "normalized_company" not in hr_cols:
+                conn.execute("ALTER TABLE pdf_hr_outreach ADD COLUMN normalized_company TEXT;")
+            if "normalized_designation" not in hr_cols:
+                conn.execute("ALTER TABLE pdf_hr_outreach ADD COLUMN normalized_designation TEXT;")
+            if "updated_at" not in hr_cols:
+                conn.execute("ALTER TABLE pdf_hr_outreach ADD COLUMN updated_at TEXT;")
 
             # Check existing columns in hr_contacts
             contact_cols = {r["name"] for r in conn.execute("PRAGMA table_info(hr_contacts)").fetchall()}
@@ -249,9 +267,64 @@ class DatabaseManager:
                     subject TEXT NOT NULL,
                     body TEXT NOT NULL,
                     email_type TEXT NOT NULL CHECK(email_type IN ('job_outreach', 'drip_outreach', 'daily_report')),
-                    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'approved', 'sent', 'rejected', 'failed', 'dry_run')),
+                    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'approved', 'sent', 'rejected', 'failed', 'dry_run', 'uncertain')),
                     sent_at TEXT,
                     error_message TEXT,
+                    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                    queue_id INTEGER,
+                    is_test INTEGER NOT NULL DEFAULT 0,
+                    record_origin TEXT NOT NULL DEFAULT 'production',
+                    followup_to_id INTEGER,
+                    followup_reason TEXT
+                );
+            """)
+
+            # Migrate legacy email_history table safely to support 'uncertain', queue_id, is_test, record_origin, and followups
+            eh_table_info = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='email_history'").fetchone()
+            eh_cols = {r["name"] for r in conn.execute("PRAGMA table_info(email_history)").fetchall()}
+            if eh_table_info and ("'uncertain'" not in (eh_table_info["sql"] or "") or "is_test" not in eh_cols):
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS email_history_v2 (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        job_hash TEXT,
+                        recipient_email TEXT NOT NULL,
+                        recipient_name TEXT,
+                        company TEXT,
+                        subject TEXT NOT NULL,
+                        body TEXT NOT NULL,
+                        email_type TEXT NOT NULL CHECK(email_type IN ('job_outreach', 'drip_outreach', 'daily_report')),
+                        status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'approved', 'sent', 'rejected', 'failed', 'dry_run', 'uncertain')),
+                        sent_at TEXT,
+                        error_message TEXT,
+                        created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                        queue_id INTEGER,
+                        is_test INTEGER NOT NULL DEFAULT 0,
+                        record_origin TEXT NOT NULL DEFAULT 'production',
+                        followup_to_id INTEGER,
+                        followup_reason TEXT
+                    );
+                """)
+                conn.execute("""
+                    INSERT INTO email_history_v2 (
+                        id, job_hash, recipient_email, recipient_name, company,
+                        subject, body, email_type, status, sent_at, error_message, created_at
+                    )
+                    SELECT
+                        id, job_hash, recipient_email, recipient_name, company,
+                        subject, body, email_type, status, sent_at, error_message, created_at
+                    FROM email_history;
+                """)
+                conn.execute("DROP TABLE email_history;")
+                conn.execute("ALTER TABLE email_history_v2 RENAME TO email_history;")
+
+            # 10b. email_suppression (Canonical bounce/unsubscribe/invalid/opt-out guard)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS email_suppression (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    email TEXT UNIQUE NOT NULL,
+                    reason TEXT NOT NULL CHECK(reason IN ('bounced', 'unsubscribed', 'invalid', 'irrelevant', 'manual_opt_out')),
+                    source TEXT DEFAULT 'system',
+                    details TEXT DEFAULT '',
                     created_at TEXT DEFAULT CURRENT_TIMESTAMP
                 );
             """)
@@ -536,6 +609,9 @@ class DatabaseManager:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_apps_portal_status ON applications(portal, status);")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_apps_created_at ON applications(created_at DESC);")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_pdf_hr_status ON pdf_hr_outreach(status);")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_pdf_hr_verif ON pdf_hr_outreach(verification_status, is_test);")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_email_history_recipient ON email_history(recipient_email, status, is_test);")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_email_suppression_email ON email_suppression(email);")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_approval_status_score ON approval_queue(status, score DESC);")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_inbox_uid ON inbox_processed_messages(mailbox, imap_uid);")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_csv_drip_email ON csv_drip_contacts(email);")
@@ -659,6 +735,16 @@ class DatabaseManager:
             normalized_url.encode("utf-8")
         ).hexdigest()[:16]
 
+    @staticmethod
+    def is_valid_job_hash(job_hash: Any) -> bool:
+        """Validate that a job_hash is a non-empty, whitespace-free identifier."""
+        if not isinstance(job_hash, str):
+            return False
+        cleaned = job_hash.strip()
+        if len(cleaned) < 8 or any(ch.isspace() for ch in cleaned):
+            return False
+        return all(ch.isalnum() or ch in ("_", "-") for ch in cleaned)
+
     
 
     def is_already_seen(self, job_url: str) -> bool:
@@ -672,10 +758,14 @@ class DatabaseManager:
 
     def add_job(self, job: Dict[str, Any]) -> bool:
         """Insert a newly scraped job. Returns True if inserted, False if already exists."""
-        job_url = job.get("url") or job.get("job_url", "")
+        job_url = (job.get("url") or job.get("job_url") or "").strip()
         if not job_url:
             return False
         job_hash = self.make_job_hash(job_url)
+        if not job_hash:
+            return False
+        if not job.get("job_hash"):
+            job["job_hash"] = job_hash
 
         with self._get_conn() as conn:
             existing = conn.execute("SELECT 1 FROM applications WHERE job_hash = ?", (job_hash,)).fetchone()
@@ -888,6 +978,32 @@ class DatabaseManager:
     # =========================================================================
 
     
+    def get_active_approval_id(self, item_type: str, reference_id: str) -> Optional[int]:
+        """Return existing queue ID if an active pending/approved item already exists."""
+        if not reference_id or not isinstance(reference_id, str):
+            return None
+        with self._get_conn() as conn:
+            if item_type == "job_application":
+                row = conn.execute(
+                    """
+                    SELECT id FROM approval_queue
+                    WHERE item_type = ? AND reference_id = ?
+                      AND (status = 'pending' OR (status = 'approved' AND execution_status = 'not_started'))
+                    ORDER BY id DESC LIMIT 1
+                    """,
+                    (item_type, reference_id.strip()),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    SELECT id FROM approval_queue
+                    WHERE item_type = ? AND reference_id = ? AND status IN ('pending', 'approved')
+                    ORDER BY id DESC LIMIT 1
+                    """,
+                    (item_type, reference_id.strip()),
+                ).fetchone()
+            return int(row["id"]) if row else None
+
     def enqueue_for_approval(
         self,
         item_type: str,
@@ -898,10 +1014,18 @@ class DatabaseManager:
         preview_payload: Dict[str, Any],
         score: float = 0.0
     ) -> int:
-        """Enqueue an application or email action for user review."""
+        """Enqueue an application or email action for user review without duplicating active items."""
 
         if item_type not in ("job_application", "cold_email", "drip_email"):
             raise ValueError(f"Invalid approval item_type: {item_type}")
+
+        if not isinstance(reference_id, str) or not reference_id.strip():
+            raise ValueError("reference_id must be a non-empty string.")
+        clean_ref = reference_id.strip()
+
+        existing_id = self.get_active_approval_id(item_type, clean_ref)
+        if existing_id is not None:
+            return existing_id
 
         # New job applications can be considered for execution.
         # Email records remain outside the application execution lifecycle.
@@ -927,7 +1051,7 @@ class DatabaseManager:
                 VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)
             """, (
                 item_type,
-                reference_id,
+                clean_ref,
                 title,
                 company,
                 details,
@@ -982,6 +1106,38 @@ class DatabaseManager:
                 items.append(item)
 
         return items
+
+    def get_approval_queue_item(self, queue_id: int) -> Optional[Dict[str, Any]]:
+        """Fetch a single approval_queue record by exact ID regardless of status."""
+        if (
+            not isinstance(queue_id, int)
+            or isinstance(queue_id, bool)
+            or queue_id <= 0
+        ):
+            raise ValueError("queue_id must be a positive integer.")
+
+        with self._get_conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM approval_queue WHERE id = ?",
+                (queue_id,),
+            ).fetchone()
+            if not row:
+                return None
+
+            item = dict(row)
+            raw_preview = item.get("preview_payload")
+            if raw_preview:
+                try:
+                    parsed = json.loads(raw_preview) if isinstance(raw_preview, str) else raw_preview
+                    item["preview_payload"] = parsed if isinstance(parsed, dict) else {}
+                    item["preview_parse_error"] = not isinstance(parsed, dict)
+                except Exception:
+                    item["preview_payload"] = {}
+                    item["preview_parse_error"] = True
+            else:
+                item["preview_payload"] = {}
+                item["preview_parse_error"] = False
+            return item
 
 
     
@@ -1104,9 +1260,13 @@ class DatabaseManager:
 
     def claim_email_execution(
         self,
-        queue_id: int
+        queue_id: int,
+        daily_limit: Optional[int] = None,
     ) -> Optional[str]:
-        """Atomically claim one approved cold email."""
+        """
+        Atomically claim one approved cold_email or drip_email item while
+        enforcing the persistent daily sending limit across concurrent workers.
+        """
 
         import uuid
 
@@ -1117,9 +1277,45 @@ class DatabaseManager:
         ):
             raise ValueError("queue_id must be a positive integer.")
 
+        if daily_limit is None:
+            try:
+                import config as cfg
+                max_limit = int(getattr(cfg, "MAX_EMAILS_PER_DAY", 15))
+            except Exception:
+                max_limit = 15
+        else:
+            max_limit = int(daily_limit)
+
         claim_token = uuid.uuid4().hex
 
         with self._get_conn() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE;")
+
+            sent_row = conn.execute(
+                """
+                SELECT COUNT(*) as cnt
+                FROM email_history
+                WHERE status = 'sent'
+                  AND COALESCE(is_test, 0) = 0
+                  AND date(COALESCE(sent_at, created_at), 'localtime') = date('now', 'localtime')
+                """
+            ).fetchone()
+            sent_today = int(sent_row["cnt"]) if sent_row else 0
+
+            inflight_row = conn.execute(
+                """
+                SELECT COUNT(*) as cnt
+                FROM email_execution_claims
+                WHERE finalized_at IS NULL
+                  AND date(claimed_at, 'localtime') = date('now', 'localtime')
+                """
+            ).fetchone()
+            inflight_today = int(inflight_row["cnt"]) if inflight_row else 0
+
+            if (sent_today + inflight_today) >= max_limit:
+                return None
+
             cursor = conn.execute(
                 """
                 INSERT INTO email_execution_claims (
@@ -1187,9 +1383,9 @@ class DatabaseManager:
 
     def get_daily_sent_email_count(self) -> int:
         """
-        Return the count of successful real email transmissions sent today.
-        Counts real successful transmissions from email_history.
-        Dry-run or failed attempts are not counted.
+        Return the count of successful real (non-test) email transmissions sent today.
+        Counts real successful transmissions from email_history (`is_test = 0`).
+        Dry-run, failed, uncertain, staged, or synthetic test records are not counted.
         Persistent across application restarts and multiple runs.
         """
         with self._get_conn() as conn:
@@ -1198,7 +1394,21 @@ class DatabaseManager:
                 SELECT COUNT(*) as cnt
                 FROM email_history
                 WHERE status = 'sent'
-                  AND date(COALESCE(sent_at, created_at)) = date('now', 'localtime')
+                  AND COALESCE(is_test, 0) = 0
+                  AND date(COALESCE(sent_at, created_at), 'localtime') = date('now', 'localtime')
+                """
+            ).fetchone()
+            return int(row["cnt"]) if row else 0
+
+    def get_active_inflight_email_claims_count(self) -> int:
+        """Count active non-finalized email execution claims initiated today."""
+        with self._get_conn() as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) as cnt
+                FROM email_execution_claims
+                WHERE finalized_at IS NULL
+                  AND date(claimed_at, 'localtime') = date('now', 'localtime')
                 """
             ).fetchone()
             return int(row["cnt"]) if row else 0
@@ -1206,20 +1416,22 @@ class DatabaseManager:
     def can_send_email(self, limit: Optional[int] = None) -> Tuple[bool, str]:
         """
         Check if daily email transmission limit has been reached.
-        Enforced before every live transmission.
+        Enforced before every live transmission using persistent sent count + active claims.
         """
         if limit is None:
             try:
                 import config as cfg
-                max_limit = int(getattr(cfg, "MAX_EMAILS_PER_DAY", 25))
+                max_limit = int(getattr(cfg, "MAX_EMAILS_PER_DAY", 15))
             except Exception:
-                max_limit = 25
+                max_limit = 15
         else:
             max_limit = int(limit)
 
         sent_today = self.get_daily_sent_email_count()
-        if sent_today >= max_limit:
-            return False, f"REJECT_DAILY_EMAIL_LIMIT_REACHED: {sent_today}/{max_limit} emails sent today"
+        inflight_today = self.get_active_inflight_email_claims_count()
+        effective_used = sent_today + inflight_today
+        if effective_used >= max_limit:
+            return False, f"REJECT_DAILY_EMAIL_LIMIT_REACHED: {sent_today}/{max_limit} emails sent today ({inflight_today} in-flight)"
         return True, f"OK: {sent_today}/{max_limit} emails sent today"
 
     # ------------------------------------------------------------------
@@ -1617,24 +1829,41 @@ class DatabaseManager:
             return row["cnt"] if row else 0
 
     def get_all_time_stats(self) -> Dict[str, Any]:
-        """Aggregate system-wide statistics for the dashboard."""
+        """Aggregate system-wide statistics for the dashboard (excluding synthetic test records)."""
         with self._get_conn() as conn:
             row = conn.execute("""
                 SELECT 
                     COUNT(*) as total_jobs_seen,
                     COALESCE(SUM(CASE WHEN status = 'applied' THEN 1 ELSE 0 END), 0) as total_applied,
-                    COALESCE(SUM(CASE WHEN email_sent = 1 THEN 1 ELSE 0 END), 0) as total_emailed,
+                    COALESCE(SUM(CASE WHEN email_sent = 1 THEN 1 ELSE 0 END), 0) as applications_emailed,
                     COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0) as total_failed,
                     COUNT(DISTINCT company) as unique_companies,
                     COALESCE(ROUND(AVG(relevance_score), 1), 0.0) as avg_match_score
                 FROM applications;
             """).fetchone()
             stats = dict(row) if row else {}
-            # Failed emails from email_history
-            failed_emails_row = conn.execute("SELECT COUNT(*) FROM email_history WHERE status = 'failed';").fetchone()
-            stats["total_failed_emails"] = failed_emails_row[0] if failed_emails_row else 0
-            # HR outreach sent
-            hr_sent_row = conn.execute("SELECT COUNT(*) FROM pdf_hr_outreach WHERE status = 'sent';").fetchone()
+
+            eh_row = conn.execute("""
+                SELECT
+                    COALESCE(SUM(CASE WHEN status = 'sent' AND COALESCE(is_test, 0) = 0 AND email_type IN ('job_outreach', 'drip_outreach') THEN 1 ELSE 0 END), 0) as real_sent_emails,
+                    COALESCE(SUM(CASE WHEN status = 'failed' AND COALESCE(is_test, 0) = 0 THEN 1 ELSE 0 END), 0) as real_failed_emails,
+                    COALESCE(SUM(CASE WHEN status = 'uncertain' AND COALESCE(is_test, 0) = 0 THEN 1 ELSE 0 END), 0) as real_uncertain_emails,
+                    COALESCE(SUM(CASE WHEN COALESCE(is_test, 0) = 1 THEN 1 ELSE 0 END), 0) as synthetic_email_records
+                FROM email_history;
+            """).fetchone()
+
+            real_sent_emails = int(eh_row["real_sent_emails"]) if eh_row else 0
+            apps_emailed = int(stats.pop("applications_emailed", 0) or 0)
+            stats["total_emailed"] = real_sent_emails if real_sent_emails > 0 else apps_emailed
+            stats["total_failed_emails"] = int(eh_row["real_failed_emails"]) if eh_row else 0
+            stats["total_uncertain_emails"] = int(eh_row["real_uncertain_emails"]) if eh_row else 0
+            stats["synthetic_email_records"] = int(eh_row["synthetic_email_records"]) if eh_row else 0
+
+            # Genuine HR outreach sent (excluding synthetic test records)
+            hr_sent_row = conn.execute("""
+                SELECT COUNT(*) FROM pdf_hr_outreach
+                WHERE status = 'sent' AND COALESCE(is_test, 0) = 0;
+            """).fetchone()
             stats["total_hr_outreach_sent"] = hr_sent_row[0] if hr_sent_row else 0
             return stats
 
@@ -1665,47 +1894,580 @@ class DatabaseManager:
                 pass
 
     
-    def get_pdf_hr_batch(self, limit: int = 50) -> List[Dict[str, Any]]:
-        """Fetch only explicitly pending HR contacts for outreach."""
+    def get_pdf_hr_batch(self, limit: int = 50, require_verified: bool = True) -> List[Dict[str, Any]]:
+        """
+        Fetch eligible pending PDF HR contacts for staging/outreach.
+        Excludes synthetic tests, suppressed contacts, hold_review, and unverified records.
+        """
+        verif_clause = "AND verification_status = 'mx_verified'" if require_verified else ""
         with self._get_conn() as conn:
-            rows = conn.execute("""
-                SELECT email, name, company, designation, status
+            rows = conn.execute(f"""
+                SELECT id, email, name,
+                       COALESCE(NULLIF(normalized_company, ''), company) as company,
+                       COALESCE(NULLIF(normalized_designation, ''), designation) as designation,
+                       status, verification_status, historical_status, queue_id
                 FROM pdf_hr_outreach
                 WHERE status = 'pending'
+                  AND COALESCE(is_test, 0) = 0
+                  {verif_clause}
+                  AND LOWER(TRIM(email)) NOT IN (SELECT LOWER(TRIM(email)) FROM email_suppression)
                 ORDER BY id ASC
                 LIMIT ?
             """, (max(1, int(limit)),)).fetchall()
 
             return [dict(row) for row in rows]
 
-
-    def mark_pdf_hr_sent(self, email: str, status: str = "sent"):
-        """Update outreach status for a contact."""
+    def mark_pdf_hr_sent(self, email: str, status: str = "sent", queue_id: Optional[int] = None):
+        """Update outreach status for a PDF HR contact without overwriting synthetic flags."""
         today = datetime.now().strftime("%Y-%m-%d")
+        clean_email = (email or "").strip().lower()
         with self._get_conn() as conn:
             conn.execute("""
                 UPDATE pdf_hr_outreach
-                SET status = ?, sent_date = ?
-                WHERE email = ?
-            """, (status, today, email.strip().lower()))
+                SET status = ?,
+                    sent_date = CASE WHEN ? = 'sent' THEN ? ELSE sent_date END,
+                    queue_id = COALESCE(?, queue_id),
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE LOWER(TRIM(email)) = ?
+            """, (status, status, today, queue_id, clean_email))
 
-    def get_pdf_hr_stats(self) -> Dict[str, int]:
-        """Fetch PDF HR drip campaign progress metrics."""
+    def get_pdf_hr_stats(self) -> Dict[str, Any]:
+        """Fetch PDF HR drip campaign progress metrics excluding synthetic test records."""
         today = datetime.now().strftime("%Y-%m-%d")
         with self._get_conn() as conn:
             row = conn.execute("""
                 SELECT
-                    COALESCE(COUNT(*), 0) as total,
-                    COALESCE(SUM(CASE WHEN status = 'sent' THEN 1 ELSE 0 END), 0) as sent,
-                    COALESCE(SUM(CASE WHEN sent_date = ? AND status = 'sent' THEN 1 ELSE 0 END), 0) as sent_today
+                    COALESCE(SUM(CASE WHEN COALESCE(is_test, 0) = 0 THEN 1 ELSE 0 END), 0) as total,
+                    COALESCE(SUM(CASE WHEN COALESCE(is_test, 0) = 0 AND status = 'sent' THEN 1 ELSE 0 END), 0) as sent,
+                    COALESCE(SUM(CASE WHEN COALESCE(is_test, 0) = 0 AND sent_date = ? AND status = 'sent' THEN 1 ELSE 0 END), 0) as sent_today,
+                    COALESCE(SUM(CASE WHEN COALESCE(is_test, 0) = 0 AND verification_status = 'mx_verified' AND status NOT IN ('invalid', 'bounced', 'unsubscribed', 'irrelevant') THEN 1 ELSE 0 END), 0) as verified,
+                    COALESCE(SUM(CASE WHEN COALESCE(is_test, 0) = 0 AND (status IN ('invalid', 'bounced', 'unsubscribed', 'irrelevant') OR verification_status IN ('invalid', 'irrelevant')) THEN 1 ELSE 0 END), 0) as invalid,
+                    COALESCE(SUM(CASE WHEN COALESCE(is_test, 0) = 0 AND (status = 'hold_review' OR verification_status IN ('unverified', 'syntax_only_unverified', 'awaiting_review')) AND status NOT IN ('sent', 'invalid', 'bounced', 'unsubscribed', 'irrelevant') THEN 1 ELSE 0 END), 0) as awaiting_review,
+                    COALESCE(SUM(CASE WHEN COALESCE(is_test, 0) = 0 AND status = 'uncertain' THEN 1 ELSE 0 END), 0) as uncertain,
+                    COALESCE(SUM(CASE WHEN COALESCE(is_test, 0) = 1 THEN 1 ELSE 0 END), 0) as synthetic_test_count,
+                    COALESCE(SUM(CASE WHEN COALESCE(is_test, 0) = 1 AND status = 'sent' THEN 1 ELSE 0 END), 0) as synthetic_sent_count
                 FROM pdf_hr_outreach;
             """, (today,)).fetchone()
             if not row:
-                return {"total": 0, "sent": 0, "sent_today": 0}
+                return {
+                    "total": 0, "sent": 0, "sent_today": 0,
+                    "verified": 0, "invalid": 0, "awaiting_review": 0,
+                    "uncertain": 0, "synthetic_test_count": 0, "synthetic_sent_count": 0,
+                }
             return {
                 "total": int(row["total"]),
                 "sent": int(row["sent"]),
                 "sent_today": int(row["sent_today"]),
+                "verified": int(row["verified"]),
+                "invalid": int(row["invalid"]),
+                "awaiting_review": int(row["awaiting_review"]),
+                "uncertain": int(row["uncertain"]),
+                "synthetic_test_count": int(row["synthetic_test_count"]),
+                "synthetic_sent_count": int(row["synthetic_sent_count"]),
+            }
+
+    def suppress_recipient(
+        self,
+        email: str,
+        reason: str,
+        source: str = "system",
+        details: str = "",
+    ) -> bool:
+        """Record an unsubscribed, bounced, invalid, or irrelevant recipient cleanly."""
+        clean_email = (email or "").strip().lower()
+        if not clean_email or "@" not in clean_email:
+            return False
+        if reason not in ("bounced", "unsubscribed", "invalid", "irrelevant", "manual_opt_out"):
+            raise ValueError(f"Invalid suppression reason: {reason}")
+        with self._get_conn() as conn:
+            conn.execute("""
+                INSERT INTO email_suppression (email, reason, source, details)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(email) DO UPDATE SET
+                    reason = excluded.reason,
+                    source = excluded.source,
+                    details = excluded.details
+            """, (clean_email, reason, source, details or ""))
+            pdf_status = "unsubscribed" if reason in ("unsubscribed", "manual_opt_out") else ("irrelevant" if reason == "irrelevant" else "invalid")
+            csv_status = "bounced" if reason == "bounced" else "skipped"
+            conn.execute(
+                """
+                UPDATE pdf_hr_outreach
+                SET status = ?,
+                    verification_status = CASE WHEN ? IN ('invalid', 'irrelevant', 'bounced') THEN ? ELSE verification_status END,
+                    validation_notes = TRIM(COALESCE(validation_notes, '') || ' | ' || ?),
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE LOWER(TRIM(email)) = ?
+                  AND COALESCE(is_test, 0) = 0
+                """,
+                (pdf_status, reason, reason if reason != "bounced" else "invalid", f"suppressed:{reason}:{source}", clean_email),
+            )
+            conn.execute(
+                """
+                UPDATE csv_drip_contacts
+                SET status = ?,
+                    error_message = ?,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE LOWER(TRIM(email)) = ?
+                  AND status NOT IN ('sent', 'completed')
+                """,
+                (csv_status, f"suppressed:{reason}:{details}", clean_email),
+            )
+            conn.execute(
+                """
+                UPDATE hr_contacts
+                SET verified = 0,
+                    reply_status = CASE WHEN ? = 'unsubscribed' THEN 'unsubscribed' ELSE reply_status END
+                WHERE LOWER(TRIM(hr_email)) = ?
+                """,
+                (reason, clean_email),
+            )
+        return True
+
+    def is_recipient_suppressed(self, email: str) -> Tuple[bool, str]:
+        """Check whether a recipient email is suppressed due to bounce, unsubscribe, or invalid status."""
+        clean_email = (email or "").strip().lower()
+        if not clean_email:
+            return True, "empty_email"
+        with self._get_conn() as conn:
+            sup = conn.execute(
+                "SELECT reason, details FROM email_suppression WHERE LOWER(TRIM(email)) = ? LIMIT 1",
+                (clean_email,),
+            ).fetchone()
+            if sup:
+                return True, f"suppressed:{sup['reason']}"
+            pdf = conn.execute(
+                """
+                SELECT status FROM pdf_hr_outreach
+                WHERE LOWER(TRIM(email)) = ?
+                  AND status IN ('invalid', 'bounced', 'unsubscribed', 'irrelevant')
+                  AND COALESCE(is_test, 0) = 0
+                LIMIT 1
+                """,
+                (clean_email,),
+            ).fetchone()
+            if pdf:
+                return True, f"pdf_status:{pdf['status']}"
+            csv_row = conn.execute(
+                """
+                SELECT status FROM csv_drip_contacts
+                WHERE LOWER(TRIM(email)) = ? AND status = 'bounced'
+                LIMIT 1
+                """,
+                (clean_email,),
+            ).fetchone()
+            if csv_row:
+                return True, "csv_status:bounced"
+        return False, ""
+
+    def check_recipient_eligibility(
+        self,
+        email: str,
+        *,
+        allow_followup: bool = False,
+        followup_reason: Optional[str] = None,
+        exclude_queue_id: Optional[int] = None,
+    ) -> Tuple[bool, str]:
+        """
+        Unified recipient eligibility check enforcing:
+          1. Suppression check (bounced, unsubscribed, invalid, irrelevant, opt-out)
+          2. Duplicate prevention across distinct job postings & drip batches
+             unless explicitly flagged as a legitimate follow-up
+          3. Protection against blindly retrying uncertain delivery outcomes
+        """
+        clean_email = (email or "").strip().lower()
+        if not clean_email or "@" not in clean_email:
+            return False, "invalid_email_syntax"
+
+        suppressed, reason = self.is_recipient_suppressed(clean_email)
+        if suppressed:
+            return False, reason
+
+        with self._get_conn() as conn:
+            uncertain_row = conn.execute(
+                """
+                SELECT id FROM email_history
+                WHERE LOWER(TRIM(recipient_email)) = ?
+                  AND status = 'uncertain'
+                  AND COALESCE(is_test, 0) = 0
+                LIMIT 1
+                """,
+                (clean_email,),
+            ).fetchone()
+            if uncertain_row:
+                return False, "uncertain_previous_delivery"
+
+            # Check active pending/approved queue items across cold_email and drip_email
+            q_params: List[Any] = [f"%{clean_email}%"]
+            excl_sql = ""
+            if exclude_queue_id is not None:
+                excl_sql = "AND aq.id != ?"
+                q_params.append(int(exclude_queue_id))
+
+            active_rows = conn.execute(
+                f"""
+                SELECT aq.id, aq.preview_payload, c.queue_id as claim_queue_id, c.finalized_at, c.final_status
+                FROM approval_queue aq
+                LEFT JOIN email_execution_claims c ON c.queue_id = aq.id
+                WHERE aq.item_type IN ('cold_email', 'drip_email')
+                  AND aq.status IN ('pending', 'approved')
+                  AND LOWER(aq.preview_payload) LIKE ?
+                  {excl_sql}
+                """,
+                q_params,
+            ).fetchall()
+            for r in active_rows:
+                try:
+                    p = json.loads(r["preview_payload"] or "{}")
+                except Exception:
+                    p = {}
+                if (p.get("recipient_email") or "").strip().lower() == clean_email:
+                    # Block if unclaimed or currently in-flight; completed 'sent' falls through to follow-up check
+                    if r["claim_queue_id"] is None or r["finalized_at"] is None:
+                        return False, f"duplicate_active_queue_item:{r['id']}"
+                    if r["final_status"] == "uncertain":
+                        return False, "uncertain_previous_delivery"
+
+            if not (allow_followup and followup_reason):
+                sent_row = conn.execute(
+                    """
+                    SELECT id, email_type FROM email_history
+                    WHERE LOWER(TRIM(recipient_email)) = ?
+                      AND status = 'sent'
+                      AND COALESCE(is_test, 0) = 0
+                    LIMIT 1
+                    """,
+                    (clean_email,),
+                ).fetchone()
+                if sent_row:
+                    return False, f"duplicate_already_sent:{sent_row['email_type']}"
+
+                pdf_sent = conn.execute(
+                    """
+                    SELECT id FROM pdf_hr_outreach
+                    WHERE LOWER(TRIM(email)) = ?
+                      AND status = 'sent'
+                      AND COALESCE(is_test, 0) = 0
+                    LIMIT 1
+                    """,
+                    (clean_email,),
+                ).fetchone()
+                if pdf_sent:
+                    return False, "duplicate_pdf_hr_already_sent"
+
+                csv_sent = conn.execute(
+                    """
+                    SELECT id FROM csv_drip_contacts
+                    WHERE LOWER(TRIM(email)) = ?
+                      AND status IN ('sent', 'completed')
+                    LIMIT 1
+                    """,
+                    (clean_email,),
+                ).fetchone()
+                if csv_sent:
+                    return False, "duplicate_csv_drip_already_sent"
+
+        return True, "eligible"
+
+    def audit_and_normalize_pdf_hr_outreach(self) -> Dict[str, int]:
+        """
+        Non-destructively audit pdf_hr_outreach and email_history:
+          - Never deletes historical or synthetic rows.
+          - Flags synthetic test rows with is_test=1 and record_origin='synthetic_test'.
+          - Populates normalized_company / normalized_designation when swapped.
+          - Sets verification_status cleanly without marking legacy hold_review rows as mx_verified.
+          - Syncs suppressed/invalid contacts into email_suppression.
+        """
+        title_keywords = (
+            "hr", "recruit", "talent", "director", "manager", "lead", "head",
+            "partner", "specialist", "officer", "coordinator", "executive",
+            "vp", "founder", "cto", "ceo", "generalist", "people", "acquisition",
+        )
+        counts = {
+            "pdf_test_flagged": 0,
+            "email_history_test_flagged": 0,
+            "swapped_fields_normalized": 0,
+            "hold_review_marked": 0,
+            "suppressed_synced": 0,
+        }
+        with self._get_conn() as conn:
+            # 1. Flag synthetic test rows in pdf_hr_outreach
+            cur1 = conn.execute(
+                """
+                UPDATE pdf_hr_outreach
+                SET is_test = 1,
+                    record_origin = 'synthetic_test',
+                    verification_status = CASE
+                        WHEN status = 'invalid' THEN 'invalid'
+                        ELSE 'synthetic_test'
+                    END,
+                    validation_notes = CASE
+                        WHEN COALESCE(validation_notes, '') = '' THEN 'Audited synthetic test record preserved'
+                        ELSE validation_notes
+                    END,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE COALESCE(is_test, 0) = 0
+                  AND (
+                    LOWER(TRIM(email)) IN ('test_recruiter@tech.corp', 'test@example.com')
+                    OR LOWER(TRIM(email)) LIKE '%@tech.corp'
+                    OR LOWER(TRIM(email)) LIKE 'bounced_%@badstartup.xyz'
+                    OR LOWER(TRIM(email)) LIKE '%@example.com'
+                  )
+                """
+            )
+            counts["pdf_test_flagged"] = cur1.rowcount
+
+            # 2. Flag synthetic test rows & dry_run origins in email_history
+            cur2 = conn.execute(
+                """
+                UPDATE email_history
+                SET is_test = 1,
+                    record_origin = 'synthetic_test'
+                WHERE COALESCE(is_test, 0) = 0
+                  AND (
+                    LOWER(TRIM(recipient_email)) IN ('test_limit@example.com', 'failed@example.com', 'test@example.com')
+                    OR LOWER(TRIM(recipient_email)) LIKE '%@example.com'
+                    OR LOWER(TRIM(recipient_email)) LIKE 'bounced_%@badstartup.xyz'
+                    OR LOWER(TRIM(recipient_email)) LIKE '%@tech.corp'
+                  )
+                """
+            )
+            counts["email_history_test_flagged"] = cur2.rowcount
+
+            conn.execute(
+                """
+                UPDATE email_history
+                SET record_origin = 'dry_run_simulation'
+                WHERE status = 'dry_run'
+                  AND COALESCE(is_test, 0) = 0
+                  AND record_origin = 'production'
+                """
+            )
+
+            # 3. Audit non-test pdf_hr_outreach rows (swapped company/designation + verification state)
+            rows = conn.execute(
+                """
+                SELECT id, email, company, designation, status, historical_status,
+                       verification_status, normalized_company, normalized_designation
+                FROM pdf_hr_outreach
+                WHERE COALESCE(is_test, 0) = 0
+                """
+            ).fetchall()
+
+            for r in rows:
+                comp = (r["company"] or "").strip()
+                desig = (r["designation"] or "").strip()
+                comp_lower = comp.lower()
+                desig_lower = desig.lower()
+
+                norm_comp = r["normalized_company"]
+                norm_desig = r["normalized_designation"]
+                note_parts = []
+
+                if not norm_comp or not norm_desig:
+                    comp_looks_like_title = any(k in comp_lower for k in title_keywords)
+                    desig_looks_like_title = any(k in desig_lower for k in title_keywords)
+                    if comp and desig and comp_looks_like_title and not desig_looks_like_title:
+                        norm_comp = desig
+                        norm_desig = comp
+                        counts["swapped_fields_normalized"] += 1
+                        note_parts.append("normalized_swapped_company_designation")
+                    else:
+                        norm_comp = comp
+                        norm_desig = desig
+
+                new_verif = r["verification_status"] or "unverified"
+                if r["status"] in ("invalid", "bounced"):
+                    new_verif = "invalid"
+                elif r["status"] == "hold_review" and new_verif in ("unverified", ""):
+                    new_verif = "awaiting_review"
+                    counts["hold_review_marked"] += 1
+
+                if note_parts or new_verif != (r["verification_status"] or "") or not r["normalized_company"]:
+                    note_str = f"hold_reason:{r['historical_status'] or 'legacy'}"
+                    if note_parts:
+                        note_str += " | " + "|".join(note_parts)
+                    conn.execute(
+                        """
+                        UPDATE pdf_hr_outreach
+                        SET normalized_company = COALESCE(normalized_company, ?),
+                            normalized_designation = COALESCE(normalized_designation, ?),
+                            verification_status = ?,
+                            validation_notes = CASE
+                                WHEN COALESCE(validation_notes, '') = '' THEN ?
+                                ELSE validation_notes
+                            END,
+                            updated_at = CURRENT_TIMESTAMP
+                        WHERE id = ?
+                        """,
+                        (norm_comp, norm_desig, new_verif, note_str, r["id"]),
+                    )
+
+                # Sync invalid/bounced/unsubscribed non-test contacts into email_suppression
+                if r["status"] in ("invalid", "bounced", "unsubscribed", "irrelevant"):
+                    reason = "bounced" if r["status"] == "bounced" else r["status"]
+                    cur_s = conn.execute(
+                        """
+                        INSERT INTO email_suppression (email, reason, source, details)
+                        VALUES (?, ?, 'pdf_hr_audit', 'Synced from pdf_hr_outreach status')
+                        ON CONFLICT(email) DO NOTHING
+                        """,
+                        ((r["email"] or "").strip().lower(), reason),
+                    )
+                    counts["suppressed_synced"] += cur_s.rowcount
+
+        return counts
+
+    def get_outreach_overview_metrics(self) -> Dict[str, Any]:
+        """Return all 10 verified outreach & drip metrics without synthetic test pollution."""
+        try:
+            import config as cfg
+            daily_limit = int(getattr(cfg, "MAX_EMAILS_PER_DAY", 15))
+        except Exception:
+            daily_limit = 15
+
+        pdf_stats = self.get_pdf_hr_stats()
+        sent_today = self.get_daily_sent_email_count()
+        inflight_today = self.get_active_inflight_email_claims_count()
+        remaining_daily = max(0, daily_limit - sent_today - inflight_today)
+
+        with self._get_conn() as conn:
+            csv_row = conn.execute("""
+                SELECT
+                    COUNT(*) as total,
+                    COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0) as pending,
+                    COALESCE(SUM(CASE WHEN status = 'staged' THEN 1 ELSE 0 END), 0) as staged,
+                    COALESCE(SUM(CASE WHEN status IN ('sent', 'completed') THEN 1 ELSE 0 END), 0) as sent,
+                    COALESCE(SUM(CASE WHEN status = 'bounced' THEN 1 ELSE 0 END), 0) as bounced
+                FROM csv_drip_contacts;
+            """).fetchone()
+
+            queue_row = conn.execute("""
+                SELECT
+                    COALESCE(SUM(CASE WHEN aq.item_type IN ('cold_email', 'drip_email') AND aq.status = 'pending' THEN 1 ELSE 0 END), 0) as awaiting_approval,
+                    COALESCE(SUM(CASE WHEN aq.item_type IN ('cold_email', 'drip_email') AND aq.status = 'approved' AND c.queue_id IS NULL THEN 1 ELSE 0 END), 0) as approved_awaiting_dispatch,
+                    COALESCE(SUM(CASE WHEN aq.item_type = 'drip_email' AND aq.status = 'approved' AND c.queue_id IS NULL THEN 1 ELSE 0 END), 0) as approved_drip_awaiting_dispatch
+                FROM approval_queue aq
+                LEFT JOIN email_execution_claims c ON c.queue_id = aq.id;
+            """).fetchone()
+
+            eh_row = conn.execute("""
+                SELECT
+                    COALESCE(SUM(CASE WHEN status = 'sent' AND COALESCE(is_test, 0) = 0 AND email_type IN ('job_outreach', 'drip_outreach') THEN 1 ELSE 0 END), 0) as sent_emails,
+                    COALESCE(SUM(CASE WHEN status = 'failed' AND COALESCE(is_test, 0) = 0 AND email_type IN ('job_outreach', 'drip_outreach') THEN 1 ELSE 0 END), 0) as failed_emails,
+                    COALESCE(SUM(CASE WHEN status = 'uncertain' AND COALESCE(is_test, 0) = 0 AND email_type IN ('job_outreach', 'drip_outreach') THEN 1 ELSE 0 END), 0) as uncertain_emails,
+                    COALESCE(SUM(CASE WHEN status = 'dry_run' THEN 1 ELSE 0 END), 0) as dry_run_simulations,
+                    COALESCE(SUM(CASE WHEN COALESCE(is_test, 0) = 1 THEN 1 ELSE 0 END), 0) as synthetic_email_records
+                FROM email_history;
+            """).fetchone()
+
+            sup_row = conn.execute("SELECT COUNT(*) as cnt FROM email_suppression;").fetchone()
+
+        csv_total = int(csv_row["total"]) if csv_row else 0
+        csv_bounced = int(csv_row["bounced"]) if csv_row else 0
+
+        return {
+            "total_imported_contacts": pdf_stats["total"] + csv_total,
+            "pdf_contacts_total": pdf_stats["total"],
+            "csv_contacts_total": csv_total,
+            "verified_contacts": pdf_stats["verified"],
+            "invalid_contacts": pdf_stats["invalid"] + csv_bounced,
+            "awaiting_review_contacts": pdf_stats["awaiting_review"],
+            "suppressed_contacts": int(sup_row["cnt"]) if sup_row else 0,
+            "messages_awaiting_approval": int(queue_row["awaiting_approval"]) if queue_row else 0,
+            "approved_awaiting_dispatch": int(queue_row["approved_awaiting_dispatch"]) if queue_row else 0,
+            "approved_drip_awaiting_dispatch": int(queue_row["approved_drip_awaiting_dispatch"]) if queue_row else 0,
+            "sent_emails": int(eh_row["sent_emails"]) if eh_row else 0,
+            "failed_emails": int(eh_row["failed_emails"]) if eh_row else 0,
+            "uncertain_emails": int(eh_row["uncertain_emails"]) if eh_row else 0,
+            "dry_run_simulations": int(eh_row["dry_run_simulations"]) if eh_row else 0,
+            "sent_today": sent_today,
+            "inflight_today": inflight_today,
+            "daily_limit": daily_limit,
+            "remaining_daily_capacity": remaining_daily,
+            "synthetic_test_contacts": pdf_stats["synthetic_test_count"],
+            "synthetic_email_records": int(eh_row["synthetic_email_records"]) if eh_row else 0,
+        }
+
+    def quarantine_approval_queue_items(
+        self,
+        queue_ids: List[int],
+        reason_note: str = "Quarantined synthetic/ineligible record after audit",
+    ) -> int:
+        """
+        Non-destructively quarantine verified synthetic or ineligible approval_queue items
+        by transitioning status to 'cancelled' while preserving original notes and rows.
+        Never deletes records and never touches email_history.
+        """
+        if not queue_ids:
+            return 0
+        valid_ids = [int(qid) for qid in queue_ids if isinstance(qid, int) and not isinstance(qid, bool) and qid > 0]
+        if not valid_ids:
+            return 0
+        placeholders = ",".join("?" for _ in valid_ids)
+        with self._get_conn() as conn:
+            cursor = conn.execute(
+                f"""
+                UPDATE approval_queue
+                SET status = 'cancelled',
+                    reviewer_notes = CASE
+                        WHEN COALESCE(reviewer_notes, '') = '' THEN ?
+                        ELSE reviewer_notes || ' | ' || ?
+                    END
+                WHERE id IN ({placeholders})
+                  AND item_type IN ('cold_email', 'drip_email')
+                  AND status IN ('pending', 'approved')
+                """,
+                [reason_note, reason_note, *valid_ids],
+            )
+            return int(cursor.rowcount)
+
+    def get_recent_outreach_logs(self, limit: int = 50) -> Dict[str, Any]:
+        """Fetch recent outreach email history (labeling synthetic tests) and approved drip queue items ready for dispatch."""
+        with self._get_conn() as conn:
+            logs_rows = conn.execute(
+                """
+                SELECT id, queue_id, job_hash, recipient_email, recipient_name, company,
+                       subject, email_type, status, sent_at, error_message, created_at,
+                       COALESCE(is_test, 0) as is_test,
+                       COALESCE(record_origin, 'production') as record_origin
+                FROM email_history
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (max(1, int(limit)),),
+            ).fetchall()
+
+            approved_rows = conn.execute(
+                """
+                SELECT aq.id as queue_id, aq.item_type, aq.reference_id, aq.title,
+                       aq.company, aq.details, aq.preview_payload, aq.decided_at, aq.created_at
+                FROM approval_queue aq
+                LEFT JOIN email_execution_claims c ON c.queue_id = aq.id
+                WHERE aq.item_type IN ('drip_email', 'cold_email')
+                  AND aq.status = 'approved'
+                  AND c.queue_id IS NULL
+                ORDER BY aq.decided_at DESC, aq.id DESC
+                LIMIT ?
+                """,
+                (max(1, int(limit)),),
+            ).fetchall()
+
+            approved_ready = []
+            for r in approved_rows:
+                item = dict(r)
+                try:
+                    payload = json.loads(item.get("preview_payload") or "{}")
+                except Exception:
+                    payload = {}
+                item["recipient_email"] = payload.get("recipient_email", "")
+                item["subject"] = payload.get("subject", item.get("title", ""))
+                item.pop("preview_payload", None)
+                approved_ready.append(item)
+
+            return {
+                "logs": [dict(r) for r in logs_rows],
+                "approved_ready": approved_ready,
             }
 
     # =========================================================================
@@ -1854,11 +2616,12 @@ class DatabaseManager:
                 FROM applications;
             """).fetchone()
 
-            # 2. Actual sent cold emails
+            # 2. Actual sent cold emails (excluding synthetic test records)
             emails_row = conn.execute("""
                 SELECT
-                    COALESCE(SUM(CASE WHEN status = 'sent' THEN 1 ELSE 0 END), 0) as confirmed_sent,
-                    COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0) as failed_emails
+                    COALESCE(SUM(CASE WHEN status = 'sent' AND COALESCE(is_test, 0) = 0 THEN 1 ELSE 0 END), 0) as confirmed_sent,
+                    COALESCE(SUM(CASE WHEN status = 'failed' AND COALESCE(is_test, 0) = 0 THEN 1 ELSE 0 END), 0) as failed_emails,
+                    COALESCE(SUM(CASE WHEN status = 'uncertain' AND COALESCE(is_test, 0) = 0 THEN 1 ELSE 0 END), 0) as uncertain_emails
                 FROM email_history;
             """).fetchone()
 
@@ -1874,6 +2637,7 @@ class DatabaseManager:
                 "failed_applications": int(applied_row["failed_applied"] if applied_row else 0),
                 "confirmed_emails_sent": int(emails_row["confirmed_sent"] if emails_row else 0),
                 "failed_emails": int(emails_row["failed_emails"] if emails_row else 0),
+                "uncertain_emails": int(emails_row["uncertain_emails"] if emails_row else 0),
                 "pending_approvals": int(pending_row["pending_count"] if pending_row else 0),
             }
 
@@ -1887,12 +2651,14 @@ class DatabaseManager:
             return {r["job_hash"] for r in rows}
 
     def get_sent_email_recipients(self) -> set:
-        """Fetch set of email addresses that have already received confirmed outreach."""
+        """Fetch set of email addresses that have already received confirmed real outreach."""
         with self._get_conn() as conn:
             rows = conn.execute("""
                 SELECT DISTINCT LOWER(TRIM(recipient_email)) as email
                 FROM email_history
-                WHERE status = 'sent' AND recipient_email IS NOT NULL
+                WHERE status IN ('sent', 'uncertain')
+                  AND COALESCE(is_test, 0) = 0
+                  AND recipient_email IS NOT NULL
             """).fetchall()
             return {r["email"] for r in rows if r["email"]}
 

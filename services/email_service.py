@@ -10,6 +10,7 @@ Coordinates end-to-end recruiter communication:
 """
 
 import time
+import smtplib
 import logging
 from datetime import datetime
 from typing import List, Dict, Any, Optional
@@ -137,6 +138,21 @@ class EmailService:
             )
             return None
 
+        # 3b. Check suppression and cross-posting/cross-batch deduplication.
+        eligible, elig_reason = self.db.check_recipient_eligibility(
+            to_email,
+            allow_followup=bool(job.get("allow_followup")),
+            followup_reason=job.get("followup_reason"),
+        )
+        if not eligible:
+            logger.info(
+                "[EmailService] Outreach staging skipped for '%s' (%s): %s",
+                company,
+                to_email,
+                elig_reason,
+            )
+            return None
+
         # 4. Generate the email draft only after verification.
         from services.scoring_service import ScoringService
 
@@ -205,7 +221,12 @@ class EmailService:
 
 
     
-    def send_approved_outreach(self, queue_id: int) -> Dict[str, Any]:
+    def send_approved_outreach(
+        self,
+        queue_id: int,
+        allow_followup: bool = False,
+        followup_reason: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """
         Send outreach only for an approved cold_email queue item
         with a verified HR recipient.
@@ -305,6 +326,18 @@ class EmailService:
                 "Outreach is blocked."
             )
 
+        # 3b. Enforce suppression and duplicate prevention across postings and drip batches.
+        eligible, elig_reason = self.db.check_recipient_eligibility(
+            recipient,
+            allow_followup=allow_followup or bool(payload.get("allow_followup")),
+            followup_reason=followup_reason or payload.get("followup_reason"),
+            exclude_queue_id=queue_id,
+        )
+        if not eligible:
+            raise PermissionError(
+                f"Recipient '{recipient}' blocked by safety guard: {elig_reason}"
+            )
+
         title = payload.get("title") or "Software Engineer"
         company = payload.get("company") or "Company"
         recipient_name = payload.get("recipient_name")
@@ -327,11 +360,11 @@ class EmailService:
                 "database_updated": False,
             }
 
-        # 5. Atomic execution claim
+        # 5. Atomic execution claim (enforces persistent daily cap atomically)
         claim_token = self.db.claim_email_execution(queue_id)
         if not claim_token:
             raise RuntimeError(
-                f"Queue item #{queue_id} is already claimed or executed."
+                f"Queue item #{queue_id} is already claimed, executed, or daily limit reached."
             )
 
         # 6. Apply inter-email pacing delay
@@ -352,23 +385,24 @@ class EmailService:
                 custom_html_body=payload.get("body_html"),
             )
         except Exception as exc:
+            err_msg = self.sender._sanitize_error(exc) if hasattr(self.sender, "_sanitize_error") else str(exc)
             self.db.finalize_email_execution(queue_id, claim_token, "failed")
+            if isinstance(exc, smtplib.SMTPRecipientsRefused) or any(code in err_msg for code in ("550", "551", "553")):
+                self.db.suppress_recipient(recipient, reason="bounced", source="smtp_dispatch", details=err_msg[:300])
             with self.db._get_conn() as conn:
                 conn.execute(
                     """
                     INSERT INTO email_history
-                    (recipient_email, subject, body, email_type, status, error_message)
-                    VALUES (?, ?, ?, 'job_outreach', 'failed', ?)
+                    (queue_id, job_hash, recipient_email, recipient_name, company, subject, body, email_type, status, error_message)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 'job_outreach', 'failed', ?)
                     """,
-                    (recipient, subject, body_content, str(exc)),
+                    (queue_id, job_hash, recipient, recipient_name, company, subject, body_content, err_msg),
                 )
             raise
 
-        is_sent = (
-            isinstance(result, dict)
-            and result.get("status") == "sent"
-            and result.get("dry_run") is False
-        )
+        result_status = result.get("status") if isinstance(result, dict) else None
+        is_sent = result_status == "sent" and result.get("dry_run") is False
+        is_uncertain = result_status == "uncertain" and result.get("dry_run") is False
 
         if is_sent:
             self.db.finalize_email_execution(queue_id, claim_token, "sent")
@@ -388,15 +422,32 @@ class EmailService:
                 conn.execute(
                     """
                     INSERT INTO email_history
-                    (recipient_email, subject, body, email_type, status)
-                    VALUES (?, ?, ?, 'job_outreach', 'sent')
+                    (queue_id, job_hash, recipient_email, recipient_name, company, subject, body, email_type, status, sent_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 'job_outreach', 'sent', CURRENT_TIMESTAMP)
                     """,
-                    (recipient, subject, body_content),
+                    (queue_id, job_hash, recipient, recipient_name, company, subject, body_content),
                 )
 
             logger.info(
                 "[EmailService] Confirmed live email dispatch for queue item #%s.",
                 queue_id,
+            )
+        elif is_uncertain:
+            err_msg = str(result.get("error") or "Uncertain SMTP delivery state after DATA")
+            self.db.finalize_email_execution(queue_id, claim_token, "uncertain")
+            with self.db._get_conn() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO email_history
+                    (queue_id, job_hash, recipient_email, recipient_name, company, subject, body, email_type, status, error_message)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 'job_outreach', 'uncertain', ?)
+                    """,
+                    (queue_id, job_hash, recipient, recipient_name, company, subject, body_content, err_msg),
+                )
+            logger.warning(
+                "[EmailService] Uncertain SMTP delivery recorded for queue item #%s (%s); skipping blind retry.",
+                queue_id,
+                recipient,
             )
         else:
             self.db.finalize_email_execution(queue_id, claim_token, "failed")
@@ -404,10 +455,10 @@ class EmailService:
                 conn.execute(
                     """
                     INSERT INTO email_history
-                    (recipient_email, subject, body, email_type, status)
-                    VALUES (?, ?, ?, 'job_outreach', 'failed')
+                    (queue_id, job_hash, recipient_email, recipient_name, company, subject, body, email_type, status)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 'job_outreach', 'failed')
                     """,
-                    (recipient, subject, body_content),
+                    (queue_id, job_hash, recipient, recipient_name, company, subject, body_content),
                 )
 
         return result
@@ -420,15 +471,21 @@ class EmailService:
         stats = {
             "total_inspected": len(messages),
             "bounces_handled": 0,
+            "unsubscribes_handled": 0,
             "interviews_detected": 0,
             "rejections_logged": 0
         }
+
+        unsubscribe_phrases = (
+            "unsubscribe", "remove me", "opt out", "opt-out", "stop emailing", "do not contact", "take me off"
+        )
 
         with self.db._get_conn() as conn:
             for msg in messages:
                 cls = msg.get("classification", {})
                 category = cls.get("category")
                 sender = msg.get("sender", "")
+                text_blob = f"{msg.get('subject', '')} {msg.get('snippet', '')}".lower()
 
                 if category == CATEGORY_HARD_BOUNCE:
                     stats["bounces_handled"] += 1
@@ -437,9 +494,16 @@ class EmailService:
                     targets = [e for e in (bounced_email, sender) if e and "@" in e]
                     for target in targets:
                         t = target.strip().lower()
-                        conn.execute("UPDATE hr_contacts SET verified = 0 WHERE LOWER(TRIM(hr_email)) = ?", (t,))
-                        conn.execute("UPDATE pdf_hr_outreach SET status = 'invalid' WHERE LOWER(TRIM(email)) = ?", (t,))
-                        conn.execute("UPDATE csv_drip_contacts SET status = 'bounced' WHERE LOWER(TRIM(email)) = ?", (t,))
+                        self.db.suppress_recipient(t, reason="bounced", source="imap_bounce", details=msg.get("subject", "")[:200])
+
+                elif any(phrase in text_blob for phrase in unsubscribe_phrases) and "@" in sender:
+                    stats["unsubscribes_handled"] += 1
+                    from email.utils import parseaddr
+                    _, sender_addr = parseaddr(sender)
+                    target_addr = (sender_addr or sender).strip().lower()
+                    if "@" in target_addr:
+                        self.db.suppress_recipient(target_addr, reason="unsubscribed", source="imap_reply", details=msg.get("subject", "")[:200])
+                        logger.info(f"[EmailService] Suppressed unsubscribed recipient: {target_addr}")
 
                 elif category == CATEGORY_POSITIVE_REPLY:
                     stats["interviews_detected"] += 1

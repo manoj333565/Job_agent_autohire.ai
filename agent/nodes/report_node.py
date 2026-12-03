@@ -92,17 +92,19 @@ def generate_report_node(state: AgentState) -> Dict[str, Any]:
 
     # 3. Generate Executive HTML Report via ReportService (F9)
     report_html = ""
+    is_dry = bool(state.get("dry_run", True))
     try:
         from services.report_service import ReportService
-        report_svc = ReportService(db_manager=db, dry_run=state.get("dry_run", True))
+        report_svc = ReportService(db_manager=db, dry_run=is_dry)
         report_result = report_svc.generate_daily_report(
             state=state,
             date_str=today_str,
-            send_email=False,
-            dry_run=state.get("dry_run", True)
+            send_email=not is_dry,
+            dry_run=is_dry
         )
         report_html = report_result.get("html_content", "")
         report_summary["html_path"] = report_result.get("html_path", "")
+        report_summary["email_dispatched"] = report_result.get("email_dispatched", False)
     except Exception as e:
         logger.warning(f"[ReportNode] Could not generate executive HTML report: {e}")
 

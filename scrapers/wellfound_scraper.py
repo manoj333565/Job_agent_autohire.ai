@@ -44,6 +44,8 @@ class WellfoundScraper(BaseScraper):
             logger.warning("[WELLFOUND] Playwright or playwright-stealth not installed. PROTECTED / UNAVAILABLE.")
             if self.mock_mode:
                 return self.get_mock_jobs(count=max_jobs)
+            self.last_status = "protected_unavailable"
+            self.last_status_reason = "playwright_unavailable"
             return []
 
         jobs = []
@@ -75,6 +77,8 @@ class WellfoundScraper(BaseScraper):
                         page_title = (await page.title()).lower()
 
                         if "login" in current_url or "challenge" in page_title or "just a moment" in page_title:
+                            self.last_status = "protected_unavailable"
+                            self.last_status_reason = f"challenge_or_auth_required ({page_title})"
                             logger.info(
                                 f"[WELLFOUND] Target requires authentication or served Cloudflare challenge "
                                 f"({page_title}). Anti-bot protections respected per policy."
@@ -122,6 +126,8 @@ class WellfoundScraper(BaseScraper):
                         logger.debug(f"[WELLFOUND] Page scrape error on {url}: {e}")
 
         except Exception as e:
+            self.last_status = "protected_unavailable"
+            self.last_status_reason = f"browser_error:{type(e).__name__}"
             logger.warning(f"[WELLFOUND] Browser execution error: {e}")
         finally:
             if browser:
@@ -129,6 +135,10 @@ class WellfoundScraper(BaseScraper):
                     await browser.close()
                 except Exception:
                     pass
+
+        if not jobs and self.last_status == "idle":
+            self.last_status = "protected_unavailable"
+            self.last_status_reason = "zero_listings_returned_under_site_protection"
 
         return jobs
 

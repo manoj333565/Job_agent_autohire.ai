@@ -34,6 +34,9 @@ def scrape_jobs_node(state: AgentState) -> Dict[str, Any]:
     raw_jobs = []
     portal_stats = {}
     errors = []
+    successful_portals = []
+    unavailable_portals = []
+    failed_portals = []
 
     try:
         engine = ScraperEngine(mock_mode=mock_mode)
@@ -42,12 +45,31 @@ def scrape_jobs_node(state: AgentState) -> Dict[str, Any]:
         raw_jobs = results.get("raw_jobs", [])
         portal_stats = results.get("portal_stats", {})
         errors = results.get("errors", [])
+        successful_portals = results.get("successful_portals") or [
+            p for p, s in portal_stats.items() if s.get("status") == "success" and s.get("jobs_found", 0) > 0
+        ]
+        unavailable_portals = results.get("unavailable_portals") or [
+            p for p, s in portal_stats.items() if s.get("status") in ("PROTECTED / UNAVAILABLE", "empty")
+        ]
+        failed_portals = results.get("failed_portals") or [
+            p for p, s in portal_stats.items() if s.get("status") == "failed"
+        ]
     except Exception as e:
         err_msg = f"ScraperEngine failure: {e}"
         logger.error(f"[ScrapeNode] ❌ {err_msg}")
         errors.append(err_msg)
 
-    summary_log = f"Scraped {len(raw_jobs)} total listings across {len(portal_stats)} portals."
+    status_notes = []
+    if unavailable_portals:
+        status_notes.append(f"unavailable/protected: {', '.join(unavailable_portals)}")
+    if failed_portals:
+        status_notes.append(f"failed: {', '.join(failed_portals)}")
+    note_suffix = f" ({'; '.join(status_notes)})" if status_notes else ""
+
+    summary_log = (
+        f"Scraped {len(raw_jobs)} unique listings from "
+        f"{len(successful_portals)}/{len(portal_stats)} active portals{note_suffix}."
+    )
     logger.info(f"[ScrapeNode] {summary_log}")
 
     return {
@@ -58,5 +80,8 @@ def scrape_jobs_node(state: AgentState) -> Dict[str, Any]:
             **state.get("stats", {}),
             "total_scraped": len(raw_jobs),
             "portal_stats": portal_stats,
+            "successful_portals": successful_portals,
+            "unavailable_portals": unavailable_portals,
+            "failed_portals": failed_portals,
         },
     }

@@ -44,6 +44,8 @@ class LinkedInScraper(BaseScraper):
             logger.warning("[LINKEDIN] Playwright or playwright-stealth not installed. PROTECTED / UNAVAILABLE.")
             if self.mock_mode:
                 return self.get_mock_jobs(count=max_jobs)
+            self.last_status = "protected_unavailable"
+            self.last_status_reason = "playwright_unavailable"
             return []
 
         jobs = []
@@ -75,6 +77,8 @@ class LinkedInScraper(BaseScraper):
 
                         # Authwall / login redirect detection
                         if "authwall" in current_url or "sign in" in page_title or "login" in current_url:
+                            self.last_status = "protected_unavailable"
+                            self.last_status_reason = f"authwall_or_rate_limit ({page_title})"
                             logger.info(f"[LINKEDIN] Public rate limit or authwall triggered ({page_title}). Respecting site controls.")
                             break
 
@@ -130,6 +134,8 @@ class LinkedInScraper(BaseScraper):
                         logger.debug(f"[LINKEDIN] Page scrape error on {url}: {e}")
 
         except Exception as e:
+            self.last_status = "protected_unavailable"
+            self.last_status_reason = f"browser_error:{type(e).__name__}"
             logger.warning(f"[LINKEDIN] Browser error: {e}")
         finally:
             if browser:
@@ -137,6 +143,10 @@ class LinkedInScraper(BaseScraper):
                     await browser.close()
                 except Exception:
                     pass
+
+        if not jobs and self.last_status == "idle":
+            self.last_status = "protected_unavailable"
+            self.last_status_reason = "zero_listings_returned_under_site_protection"
 
         return jobs
 

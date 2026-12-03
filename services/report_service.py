@@ -284,16 +284,48 @@ class ReportService:
             </div>
             """
 
-        # ── 7-Day Trend Rows ─────────────────────────────────────────────────
+        # ── 7-Day Trend Rows & Inline HTML Mini-Chart ────────────────────────
+        daily_records = trend_7d.get("daily_records", [])
+        max_scraped = max([r.get("scraped", 0) for r in daily_records] or [1]) or 1
+        max_applied = max([r.get("applied", 0) for r in daily_records] or [1]) or 1
+
+        mini_chart_bars = ""
         trend_rows = ""
-        for rec in trend_7d.get("daily_records", []):
+        for rec in daily_records:
+            scraped_v = rec.get("scraped", 0)
+            applied_v = rec.get("applied", 0)
+            emailed_v = rec.get("emailed", 0)
+            date_label = str(rec.get("date", ""))[-5:]
+            scraped_h = max(4, int((scraped_v / max_scraped) * 48)) if scraped_v > 0 else 3
+            applied_h = max(4, int((applied_v / max_applied) * 48)) if applied_v > 0 else 3
+            mini_chart_bars += f"""
+              <td style="vertical-align:bottom; text-align:center; padding:0 4px;">
+                <div style="display:inline-block; width:10px; height:{scraped_h}px; background:#93C5FD; border-radius:3px 3px 0 0;" title="Scraped: {scraped_v}"></div>
+                <div style="display:inline-block; width:10px; height:{applied_h}px; background:#1A56DB; border-radius:3px 3px 0 0;" title="Applied: {applied_v}"></div>
+                <div style="font-size:10px; color:#64748B; margin-top:4px;">{date_label}</div>
+              </td>
+            """
             trend_rows += f"""
             <tr style="border-bottom:1px solid #F1F5F9;">
               <td style="padding:8px 12px; font-size:12px; color:#334155;">{rec.get('date')}</td>
-              <td style="padding:8px 12px; font-size:12px; font-weight:600; color:#1A56DB;">{rec.get('applied', 0)}</td>
-              <td style="padding:8px 12px; font-size:12px; color:#8B5CF6;">{rec.get('emailed', 0)}</td>
-              <td style="padding:8px 12px; font-size:12px; color:#64748B;">{rec.get('scraped', 0)}</td>
+              <td style="padding:8px 12px; font-size:12px; font-weight:600; color:#1A56DB;">{applied_v}</td>
+              <td style="padding:8px 12px; font-size:12px; color:#8B5CF6;">{emailed_v}</td>
+              <td style="padding:8px 12px; font-size:12px; color:#64748B;">{scraped_v}</td>
             </tr>
+            """
+
+        mini_chart_html = ""
+        if daily_records:
+            mini_chart_html = f"""
+            <div style="padding:12px 16px; background:#FFFFFF; border-bottom:1px solid #E2E8F0;">
+              <div style="font-size:11px; color:#64748B; margin-bottom:8px;">
+                <span style="display:inline-block; width:8px; height:8px; background:#93C5FD; border-radius:2px;"></span> Scraped &nbsp;&nbsp;
+                <span style="display:inline-block; width:8px; height:8px; background:#1A56DB; border-radius:2px;"></span> Applied (7-Day Mini-Chart)
+              </div>
+              <table style="width:100%; border-collapse:collapse; height:68px;">
+                <tr>{mini_chart_bars}</tr>
+              </table>
+            </div>
             """
 
         # ── Pending Approvals Alert ──────────────────────────────────────────
@@ -426,12 +458,13 @@ class ReportService:
       {bounce_html}
       {inbox_html}
 
-      <!-- 7-Day Performance Trends Table -->
+      <!-- 7-Day Performance Trends Mini-Chart & Table -->
       <div style="border:1px solid #E2E8F0; border-radius:8px; overflow:hidden; margin-bottom:24px;">
         <div style="background:#F8FAFC; padding:12px 16px; border-bottom:1px solid #E2E8F0; display:flex; justify-content:space-between; align-items:center;">
           <span style="font-size:13px; font-weight:700; color:#0F172A;">📊 7-Day Performance & Activity Trends</span>
           <span style="font-size:11px; color:#64748B;">Avg: <strong>{trend_7d.get('averages', {}).get('applied_per_day', 0)}</strong> apps/day</span>
         </div>
+        {mini_chart_html}
         <table style="width:100%; border-collapse:collapse; text-align:left;">
           <thead>
             <tr style="background:#FAFCFF; font-size:11px; color:#64748B; text-transform:uppercase;">

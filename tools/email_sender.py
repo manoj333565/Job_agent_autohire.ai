@@ -25,6 +25,10 @@ import config as cfg
 logger = logging.getLogger("CareerPilot.Tools.EmailSender")
 
 
+class _UncertainDeliveryException(Exception):
+    """Internal signal when SMTP fails mid/post-DATA so callers never blindly retry."""
+
+
 class EmailSender:
     """
     Gmail SMTP SSL / STARTTLS Outbound Mail Engine.
@@ -37,10 +41,77 @@ class EmailSender:
         resume_path: Optional[str] = None,
         dry_run: bool = True
     ):
-        self.gmail_address = gmail_address or cfg.GMAIL_ADDRESS
-        self.app_password = app_password or cfg.GMAIL_APP_PASSWORD
+        self.gmail_address = (gmail_address if gmail_address is not None else cfg.GMAIL_ADDRESS).strip()
+        raw_pw = app_password if app_password is not None else cfg.GMAIL_APP_PASSWORD
+        if hasattr(cfg, "normalize_gmail_app_password"):
+            self.app_password = cfg.normalize_gmail_app_password(raw_pw)
+        else:
+            self.app_password = "".join(str(raw_pw or "").split())
         self.resume_path = Path(resume_path or cfg.RESUME_PATH)
         self.dry_run = dry_run
+
+    def _sanitize_error(self, exc: Exception) -> str:
+        """Return an error string guaranteed not to leak the Gmail App Password."""
+        text = str(exc)
+        if self.app_password and self.app_password in text:
+            text = text.replace(self.app_password, "***")
+        return text
+
+    def _dispatch_smtp_message(self, msg: MIMEMultipart, recipient_label: str) -> Dict[str, Any]:
+        """
+        Send a MIME message via Gmail SMTP (SSL 465 primary, STARTTLS 587 fallback).
+        - Fails immediately on SMTPAuthenticationError without port-587 retry.
+        - Classifies mid-DATA / post-DATA transport ambiguities as 'uncertain' without blind retry.
+        """
+        def _attempt_send(use_ssl: bool) -> None:
+            send_started = False
+            try:
+                if use_ssl:
+                    logger.info(f"[EmailSender] Attempting Gmail SSL dispatch to {recipient_label} (port 465)...")
+                    with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=15) as server:
+                        server.login(self.gmail_address, self.app_password)
+                        send_started = True
+                        server.send_message(msg)
+                else:
+                    logger.info(f"[EmailSender] Attempting Gmail STARTTLS dispatch to {recipient_label} (port 587)...")
+                    with smtplib.SMTP("smtp.gmail.com", 587, timeout=15) as server:
+                        server.ehlo()
+                        server.starttls()
+                        server.ehlo()
+                        server.login(self.gmail_address, self.app_password)
+                        send_started = True
+                        server.send_message(msg)
+            except smtplib.SMTPAuthenticationError:
+                raise
+            except (smtplib.SMTPServerDisconnected, TimeoutError, ConnectionResetError, BrokenPipeError, OSError) as transport_err:
+                if send_started:
+                    raise _UncertainDeliveryException(self._sanitize_error(transport_err)) from transport_err
+                raise
+
+        try:
+            _attempt_send(use_ssl=True)
+            logger.info(f"✅ [EMAIL DISPATCHED] Successfully sent to {recipient_label}")
+            return {"status": "sent", "dry_run": False, "transport": "ssl_465"}
+        except smtplib.SMTPAuthenticationError as auth_err:
+            logger.error(f"[EmailSender] Gmail authentication failed (port 465): {self._sanitize_error(auth_err)}")
+            raise
+        except _UncertainDeliveryException as unc_err:
+            logger.warning(f"[EmailSender] Uncertain SMTP outcome after DATA for {recipient_label}: {unc_err}")
+            return {"status": "uncertain", "dry_run": False, "error": str(unc_err), "uncertain": True}
+        except (smtplib.SMTPRecipientsRefused, smtplib.SMTPSenderRefused, smtplib.SMTPDataError):
+            raise
+        except Exception as ssl_err:
+            logger.warning(f"[EmailSender] SSL 465 pre-send connection error ({self._sanitize_error(ssl_err)}). Falling back to STARTTLS (port 587)...")
+            try:
+                _attempt_send(use_ssl=False)
+                logger.info(f"✅ [EMAIL DISPATCHED] Successfully sent via STARTTLS to {recipient_label}")
+                return {"status": "sent", "dry_run": False, "transport": "starttls_587"}
+            except smtplib.SMTPAuthenticationError as auth_err:
+                logger.error(f"[EmailSender] Gmail authentication failed (port 587): {self._sanitize_error(auth_err)}")
+                raise
+            except _UncertainDeliveryException as unc_err:
+                logger.warning(f"[EmailSender] Uncertain SMTP outcome after DATA (port 587) for {recipient_label}: {unc_err}")
+                return {"status": "uncertain", "dry_run": False, "error": str(unc_err), "uncertain": True}
 
     def build_message(
         self,
@@ -279,34 +350,15 @@ To opt out of future correspondence, reply with 'Unsubscribe'.
         if not self.gmail_address or not self.app_password:
             raise ValueError("Gmail credentials not configured in environment (GMAIL_ADDRESS, GMAIL_APP_PASSWORD).")
 
-        try:
-            logger.info(f"[EmailSender] Attempting Gmail SSL dispatch to {recipient_email} (port 465)...")
-            with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=15) as server:
-                server.login(self.gmail_address, self.app_password)
-                server.send_message(msg)
-                logger.info(f"✅ [EMAIL DISPATCHED] Successfully sent to {recipient_email}")
-                return {
-                    "status": "sent",
-                    "recipient": recipient_email,
-                    "job_title": job_title,
-                    "company": company_name,
-                    "dry_run": False
-                }
-        except Exception as ssl_err:
-            logger.warning(f"[EmailSender] SSL 465 failed: {ssl_err}. Falling back to STARTTLS (port 587)...")
-            with smtplib.SMTP("smtp.gmail.com", 587, timeout=15) as server:
-                server.ehlo()
-                server.starttls()
-                server.login(self.gmail_address, self.app_password)
-                server.send_message(msg)
-                logger.info(f"✅ [EMAIL DISPATCHED] Successfully sent via STARTTLS to {recipient_email}")
-                return {
-                    "status": "sent",
-                    "recipient": recipient_email,
-                    "job_title": job_title,
-                    "company": company_name,
-                    "dry_run": False
-                }
+        dispatch_res = self._dispatch_smtp_message(msg, recipient_email)
+        return {
+            "status": dispatch_res["status"],
+            "recipient": recipient_email,
+            "job_title": job_title,
+            "company": company_name,
+            "dry_run": False,
+            **({"error": dispatch_res["error"], "uncertain": True} if dispatch_res["status"] == "uncertain" else {})
+        }
 
     
     def send_summary_email(
@@ -363,46 +415,12 @@ To opt out of future correspondence, reply with 'Unsubscribe'.
         part = MIMEText(html_body, "html", "utf-8")
         msg.attach(part)
 
-        # Live dispatch: SSL 465 with STARTTLS 587 fallback.
         try:
-            with smtplib.SMTP_SSL(
-                "smtp.gmail.com", 465, timeout=15
-            ) as server:
-                server.login(self.gmail_address, self.app_password)
-                server.send_message(msg)
-
-            logger.info(
-                "[EmailSender] Summary email successfully dispatched."
-            )
-            return True
-
-        except Exception as ssl_err:
-            logger.warning(
-                "[EmailSender] SSL dispatch failed: %s. "
-                "Trying STARTTLS.",
-                ssl_err,
-            )
-
-            try:
-                with smtplib.SMTP(
-                    "smtp.gmail.com", 587, timeout=15
-                ) as server:
-                    server.ehlo()
-                    server.starttls()
-                    server.ehlo()
-                    server.login(self.gmail_address, self.app_password)
-                    server.send_message(msg)
-
-                logger.info(
-                    "[EmailSender] Summary email dispatched via STARTTLS."
-                )
-                return True
-
-            except Exception:
-                logger.exception(
-                    "[EmailSender] Summary email dispatch failed."
-                )
-                return False
+            dispatch_res = self._dispatch_smtp_message(msg, to_email.strip())
+            return dispatch_res.get("status") == "sent"
+        except Exception as exc:
+            logger.error(f"[EmailSender] Summary email dispatch failed: {self._sanitize_error(exc)}")
+            return False
 
 
 

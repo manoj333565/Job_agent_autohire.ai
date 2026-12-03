@@ -18,6 +18,7 @@ Handles:
 
 import os
 import re
+import html
 import json
 import time
 import random
@@ -29,11 +30,29 @@ import config as cfg
 
 logger = logging.getLogger("CareerPilot.ScoringService")
 
+MAX_BACKOFF_SECONDS = 30.0
+
+
+class TransientGeminiError(RuntimeError):
+    """Raised when Gemini fails across retries due to transient 503/429/timeout errors."""
+
 
 def compute_url_hash(url: str) -> str:
     """Return deterministic SHA-256 job hash matching database schema."""
     from database.db_manager import DatabaseManager
     return DatabaseManager.make_job_hash(url)
+
+
+def resolve_job_hash(job: Dict[str, Any]) -> str:
+    """
+    Resolve a consistent SHA-256 job hash from an existing valid hash or job URL.
+    Never invents a colliding title-only hash when the URL is missing.
+    """
+    existing = job.get("job_hash")
+    if isinstance(existing, str) and existing.strip():
+        return existing.strip()
+    url = (job.get("job_url") or job.get("url") or "").strip()
+    return compute_url_hash(url) if url else ""
 
 
 def mask_key(key: str) -> str:
@@ -69,6 +88,7 @@ class ScoringService:
         self.fallback_models = getattr(cfg, "GEMINI_FALLBACK_MODELS", ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.8-flash"])
 
         self._last_call_timestamp: float = 0.0
+        self._transient_circuit_open: bool = False
 
         # Lazy init Google GenAI Client
         self._client = None
@@ -96,7 +116,7 @@ class ScoringService:
         # API Response Cache for Gemini calls and prompt generations
         try:
             from services.api_cache_service import ApiCacheService
-            self.api_cache = ApiCacheService(self.db_manager) if self.db_manager else None
+            self.api_cache = ApiCacheService(self.db) if self.db else None
         except Exception:
             self.api_cache = None
 
@@ -125,7 +145,9 @@ class ScoringService:
             except Exception as e:
                 logger.warning(f"[ScoringService] Error loading context from ProfileService: {e}")
 
-        # Fallback profile context matching Manoj Kumar Mandal's exact resume
+        # Fallback profile context matching verified user_profile.json & resume
+        raw_profile = cfg.load_user_profile() or {}
+        raw_vs = raw_profile.get("verified_skills", {}) if isinstance(raw_profile, dict) else {}
         return {
             "candidate_identity": {
                 "name": "Manoj Kumar Mandal",
@@ -136,10 +158,11 @@ class ScoringService:
                 "location": "India (Remote / Hybrid / On-Site)"
             },
             "verified_skills_by_proficiency": {
-                "Proficient": ["RAG", "Agentic AI", "Vector Databases", "Python", "SQL", "Machine Learning", "Deep Learning", "NLP"],
-                "Intermediate": ["LangChain", "LangGraph", "FastAPI", "Hugging Face / Transformers", "Scikit-learn", "OpenCV", "Streamlit", "SHAP"],
-                "Learning": ["Docker", "PyTorch", "TensorFlow", "MLOps"]
+                "Proficient": list(raw_vs.get("proficient") or ["RAG", "Agentic AI", "Vector Databases"]),
+                "Intermediate": list(raw_vs.get("intermediate") or ["LangChain", "LangGraph", "Hugging Face / Transformers", "FastAPI"]),
+                "Learning": list(raw_vs.get("learning") or ["Docker", "PyTorch", "TensorFlow"]),
             },
+            "historical_resume_skills": raw_profile.get("resume_qualifications", {}) if isinstance(raw_profile, dict) else {},
             "projects": [
                 {
                     "name": "EduNexora AI – Intelligent Student Performance Prediction System",
@@ -176,6 +199,52 @@ class ScoringService:
     # Public Scoring API
     # ------------------------------------------------------------------
 
+    def _finalize_scored_job(
+        self,
+        scored: Dict[str, Any],
+        emb_sc: Optional[float],
+    ) -> Dict[str, Any]:
+        """
+        Attach embedding score, effective weights, and combined final score without
+        ever mislabeling heuristic fallback scores as LLM-generated scores.
+        """
+        is_ai = bool(scored.get("is_ai_generated"))
+        primary_sc = float(scored.get("match_score") or scored.get("relevance_score", 0.0))
+        primary_sc = max(0.0, min(10.0, round(primary_sc, 1)))
+
+        scored["primary_score"] = primary_sc
+        scored["llm_score"] = primary_sc if is_ai else None
+        scored["heuristic_score"] = None if is_ai else primary_sc
+        scored["scoring_engine"] = "gemini" if is_ai else "heuristic_fallback"
+        scored["embedding_score"] = round(emb_sc, 1) if emb_sc is not None else None
+
+        final_sc = self.embedding_service.combine_scores(primary_sc, emb_sc)
+        scored["final_score"] = final_sc
+        scored["relevance_score"] = final_sc
+        scored["match_score"] = final_sc
+        scored["hybrid_scoring_active"] = emb_sc is not None
+        scored["scoring_weights"] = (
+            self.embedding_service.get_effective_weights()
+            if emb_sc is not None
+            else {
+                "hybrid_active": False,
+                "primary_weight": 1.0,
+                "embedding_weight": 0.0,
+                "reason": self.embedding_service.fallback_reason or "embedding_unavailable",
+            }
+        )
+
+        if final_sc >= 8.0:
+            scored["recommendation"] = "STRONG_APPLY"
+        elif final_sc >= cfg.MATCH_SCORE_THRESHOLD:
+            scored["recommendation"] = "APPLY"
+        elif final_sc >= 5.0:
+            scored["recommendation"] = "CONSIDER"
+        else:
+            scored["recommendation"] = "SKIP"
+
+        return scored
+
     def score_jobs(
         self,
         jobs: List[Dict[str, Any]],
@@ -189,45 +258,41 @@ class ScoringService:
             return []
 
         candidate_context = self._get_candidate_context()
+        self._transient_circuit_open = False
         logger.info(f"[ScoringService] Initiating scoring for {len(jobs)} jobs (Mock/Heuristic Mode: {self.mock_mode})...")
 
-        scored_jobs = []
+        gemini_by_index: Dict[int, Dict[str, Any]] = {}
 
         if not self.mock_mode and self._client:
-            # Try single-call batch scoring first
             try:
-                scored_jobs = self._batch_score_with_gemini(jobs, candidate_context)
+                gemini_by_index = self._batch_score_with_gemini_indexed(jobs, candidate_context)
+            except TransientGeminiError as e:
+                self._transient_circuit_open = True
+                logger.warning(
+                    f"[ScoringService] Gemini transiently unavailable ({e}). "
+                    f"Tripping circuit breaker for this run and using heuristic fallback."
+                )
             except Exception as e:
-                logger.warning(f"[ScoringService] Batch Gemini scoring failed: {e}. Falling back to individual/heuristic scoring.")
-                scored_jobs = []
+                logger.warning(
+                    f"[ScoringService] Batch Gemini scoring failed ({e}). "
+                    f"Falling back cleanly per job."
+                )
 
-        # If batch scoring didn't produce results, score individually with heuristic fallback
-        if not scored_jobs or len(scored_jobs) != len(jobs):
-            scored_jobs = []
-            for job in jobs:
-                scored_jobs.append(self.score_single_job(job, candidate_context))
+        scored_jobs: List[Dict[str, Any]] = []
+        for idx, job in enumerate(jobs):
+            if idx in gemini_by_index:
+                scored_jobs.append(gemini_by_index[idx])
+                continue
 
-        # Attach and combine embedding scores for any batch jobs not yet enriched
-        jobs_needing_emb = [j for j in scored_jobs if "embedding_score" not in j]
-        if jobs_needing_emb:
-            raw_jobs_needing_emb = [jobs[i] for i, j in enumerate(scored_jobs) if "embedding_score" not in j]
-            emb_scores = self.embedding_service.compute_similarity_scores(raw_jobs_needing_emb, candidate_context)
-            for j, emb_sc in zip(jobs_needing_emb, emb_scores):
-                llm_sc = float(j.get("match_score") or j.get("relevance_score", 0.0))
-                j["llm_score"] = round(llm_sc, 1)
-                j["embedding_score"] = round(emb_sc, 1) if emb_sc is not None else None
-                final_sc = self.embedding_service.combine_scores(llm_sc, emb_sc)
-                j["final_score"] = final_sc
-                j["relevance_score"] = final_sc
-                j["match_score"] = final_sc
-                if final_sc >= 8.0:
-                    j["recommendation"] = "STRONG_APPLY"
-                elif final_sc >= cfg.MATCH_SCORE_THRESHOLD:
-                    j["recommendation"] = "APPLY"
-                elif final_sc >= 5.0:
-                    j["recommendation"] = "CONSIDER"
-                else:
-                    j["recommendation"] = "SKIP"
+            if self._transient_circuit_open or self.mock_mode or not self._client:
+                job_hash = resolve_job_hash(job)
+                scored_jobs.append(self._heuristic_fallback_score(job, candidate_context, job_hash))
+            else:
+                scored_jobs.append(self._score_primary_single_job(job, candidate_context))
+
+        emb_scores = self.embedding_service.compute_similarity_scores(jobs, candidate_context)
+        for scored, emb_sc in zip(scored_jobs, emb_scores):
+            self._finalize_scored_job(scored, emb_sc)
 
         # Sort jobs descending by relevance_score (which holds final_score)
         scored_jobs.sort(key=lambda x: x.get("relevance_score", 0.0), reverse=True)
@@ -236,8 +301,34 @@ class ScoringService:
         if persist_to_db and self.db:
             self._persist_scores_to_db(scored_jobs)
 
-        logger.info(f"[ScoringService] Successfully scored and ranked {len(scored_jobs)} jobs.")
+        ai_count = sum(1 for j in scored_jobs if j.get("is_ai_generated"))
+        heur_count = len(scored_jobs) - ai_count
+        hybrid_active = any(j.get("hybrid_scoring_active") for j in scored_jobs)
+        logger.info(
+            f"[ScoringService] Scored {len(scored_jobs)} jobs "
+            f"(Gemini: {ai_count}, Heuristic: {heur_count}, HybridEmbedding: {hybrid_active})."
+        )
         return scored_jobs
+
+    def _score_primary_single_job(
+        self,
+        job: Dict[str, Any],
+        candidate_context: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Score a single job using Gemini if available and circuit is closed, else heuristic fallback."""
+        job_hash = resolve_job_hash(job)
+        if not self.mock_mode and self._client and not self._transient_circuit_open:
+            try:
+                indexed = self._batch_score_with_gemini_indexed([job], candidate_context)
+                if 0 in indexed:
+                    return indexed[0]
+            except TransientGeminiError as e:
+                self._transient_circuit_open = True
+                logger.warning(f"[ScoringService] Single-job Gemini call hit transient error: {e}. Using heuristic fallback.")
+            except Exception as e:
+                logger.debug(f"[ScoringService] Individual Gemini scoring exception: {e}")
+
+        return self._heuristic_fallback_score(job, candidate_context, job_hash)
 
     def score_single_job(
         self,
@@ -246,45 +337,9 @@ class ScoringService:
     ) -> Dict[str, Any]:
         """Score an individual job listing with heuristic fallback and semantic embedding."""
         ctx = candidate_context or self._get_candidate_context()
-        url = (job.get("job_url") or job.get("url") or "").strip()
-        job_hash = compute_url_hash(url) if url else hashlib.sha256(job.get("title", "").encode("utf-8")).hexdigest()
-
-        scored = None
-        # If live client is enabled and not mock mode, try single Gemini scoring
-        if not self.mock_mode and self._client:
-            try:
-                scores = self._batch_score_with_gemini([job], ctx)
-                if scores:
-                    scored = scores[0]
-            except Exception as e:
-                logger.debug(f"[ScoringService] Individual Gemini scoring exception: {e}")
-
-        # Fallback to deterministic weighted heuristic scoring if not scored
-        if not scored:
-            scored = self._heuristic_fallback_score(job, ctx, job_hash)
-
-        # Attach embedding semantic similarity score and compute combined final_score
-        llm_sc = float(scored.get("match_score") or scored.get("relevance_score", 0.0))
-        scored["llm_score"] = round(llm_sc, 1)
-
+        scored = self._score_primary_single_job(job, ctx)
         emb_sc = self.embedding_service.compute_single_similarity(job, ctx)
-        scored["embedding_score"] = round(emb_sc, 1) if emb_sc is not None else None
-
-        final_sc = self.embedding_service.combine_scores(llm_sc, emb_sc)
-        scored["final_score"] = final_sc
-        scored["relevance_score"] = final_sc
-        scored["match_score"] = final_sc
-
-        if final_sc >= 8.0:
-            scored["recommendation"] = "STRONG_APPLY"
-        elif final_sc >= cfg.MATCH_SCORE_THRESHOLD:
-            scored["recommendation"] = "APPLY"
-        elif final_sc >= 5.0:
-            scored["recommendation"] = "CONSIDER"
-        else:
-            scored["recommendation"] = "SKIP"
-
-        return scored
+        return self._finalize_scored_job(scored, emb_sc)
 
     # Convenience alias
     score_job = score_single_job
@@ -293,10 +348,27 @@ class ScoringService:
     # Gemini Invocation with Multi-Model Fallback & Backoff
     # ------------------------------------------------------------------
 
+    def _generate_content_with_timeout(self, model_cand: str, prompt: str) -> Any:
+        """Invoke Gemini generate_content with configured HTTP timeout when supported."""
+        try:
+            from google.genai import types
+            http_opts = types.HttpOptions(timeout=int(max(1.0, float(self.timeout_seconds)) * 1000))
+            gen_cfg = types.GenerateContentConfig(http_options=http_opts)
+            return self._client.models.generate_content(
+                model=model_cand,
+                contents=prompt,
+                config=gen_cfg,
+            )
+        except TypeError:
+            return self._client.models.generate_content(
+                model=model_cand,
+                contents=prompt,
+            )
+
     def _call_gemini_with_retry(self, prompt: str) -> str:
         """
-        Execute request against Gemini with exponential backoff and model progression fallback.
-        Catches 429 (quota), 503 (demand spikes), and 404 (deprecated model endpoints).
+        Execute request against Gemini with capped exponential backoff + jitter and model progression fallback.
+        Catches 429 (quota), 503 (demand spikes), timeouts, and 404 (deprecated model endpoints).
         """
         self._enforce_quota_delay()
 
@@ -306,21 +378,21 @@ class ScoringService:
                 models_to_try.append(m)
 
         last_error = None
+        saw_transient_error = False
 
         for model_cand in models_to_try:
             logger.debug(f"[ScoringService] Attempting generation with model candidate: '{model_cand}'")
-            delay = self.backoff_factor
+            delay = max(0.5, float(self.backoff_factor))
 
             for attempt in range(1, self.max_retries + 1):
                 try:
                     logger.debug(f"[ScoringService] Model '{model_cand}' - Attempt {attempt}/{self.max_retries}...")
-                    response = self._client.models.generate_content(
-                        model=model_cand,
-                        contents=prompt,
-                    )
-                    text = (response.text or "").strip()
+                    response = self._generate_content_with_timeout(model_cand, prompt)
+                    text = (getattr(response, "text", None) or "").strip()
                     if text:
                         return text
+                    last_error = ValueError("Empty response text from Gemini")
+                    saw_transient_error = True
                 except Exception as e:
                     last_error = e
                     err_msg = str(e).lower()
@@ -329,53 +401,117 @@ class ScoringService:
                         logger.warning(f"[ScoringService] Model '{model_cand}' not available (404). Switching candidate...")
                         break
 
-                    is_retryable = any(k in err_msg for k in ["429", "503", "quota", "resource_exhausted", "unavailable", "timeout"])
+                    is_retryable = any(
+                        k in err_msg
+                        for k in ["429", "503", "quota", "resource_exhausted", "unavailable", "timeout", "deadline", "service unavailable"]
+                    )
+                    if is_retryable:
+                        saw_transient_error = True
                     if is_retryable and attempt < self.max_retries:
-                        jitter = random.uniform(0.1, 0.5)
-                        sleep_s = delay + jitter
+                        base_delay = min(MAX_BACKOFF_SECONDS, delay)
+                        sleep_s = base_delay * random.uniform(0.5, 1.5)
                         logger.warning(
-                            f"[ScoringService] Model '{model_cand}' attempt {attempt} failed ({type(e).__name__}). "
-                            f"Retrying in {sleep_s:.1f}s..."
+                            f"[ScoringService] Model '{model_cand}' attempt {attempt}/{self.max_retries} failed "
+                            f"({type(e).__name__}). Retrying in {sleep_s:.1f}s..."
                         )
                         time.sleep(sleep_s)
-                        delay *= 2.0
+                        delay = min(MAX_BACKOFF_SECONDS, delay * 2.0)
                     else:
-                        logger.warning(f"[ScoringService] Model '{model_cand}' attempt {attempt} failed: {type(e).__name__}")
+                        logger.warning(
+                            f"[ScoringService] Model '{model_cand}' attempt {attempt}/{self.max_retries} failed: {type(e).__name__}"
+                        )
                         break
 
-        raise RuntimeError(f"All Gemini models exhausted after retries. Last error: {last_error}")
+        msg = f"All Gemini models exhausted after retries. Last error: {last_error}"
+        if saw_transient_error:
+            raise TransientGeminiError(msg)
+        raise RuntimeError(msg)
 
     # ------------------------------------------------------------------
     # Batch Gemini Scoring Prompt & Parser
     # ------------------------------------------------------------------
 
-    def _batch_score_with_gemini(
+    @staticmethod
+    def _validate_gemini_score_entry(score_data: Any) -> Optional[float]:
+        """Validate structured Gemini score payload and return clamped score or None if invalid."""
+        if not isinstance(score_data, dict):
+            return None
+        raw_score = score_data.get("match_score")
+        if raw_score is None:
+            raw_score = score_data.get("relevance_score")
+        if raw_score is None or isinstance(raw_score, bool):
+            return None
+        try:
+            val = float(raw_score)
+        except (TypeError, ValueError):
+            return None
+        if val != val:  # NaN check
+            return None
+        return max(0.0, min(10.0, round(val, 1)))
+
+    def _batch_score_with_gemini_indexed(
         self,
         jobs: List[Dict[str, Any]],
         candidate_context: Dict[str, Any]
-    ) -> List[Dict[str, Any]]:
+    ) -> Dict[int, Dict[str, Any]]:
         """
-        Execute batched structured scoring via Gemini Flash Lite with exponential backoff.
+        Execute batched structured scoring via Gemini with response caching and strict schema validation.
+        Returns a mapping {job_index: validated_scored_job_dict}. Missing or malformed items are omitted
+        so callers fall back honestly instead of fabricating Gemini scores.
         """
-        prompt = self._build_gemini_prompt(jobs, candidate_context)
-        raw_text = self._call_gemini_with_retry(prompt)
+        cache_params = {
+            "model": self.model_name,
+            "jobs": [
+                {
+                    "hash": resolve_job_hash(j),
+                    "title": j.get("title", ""),
+                    "company": j.get("company", ""),
+                    "desc": (j.get("description") or "")[:600],
+                }
+                for j in jobs
+            ],
+            "skills": candidate_context.get("verified_skills_by_proficiency", {}),
+        }
 
-        # Clean and parse JSON array
+        raw_text = None
+        if self.api_cache:
+            cached = self.api_cache.get("gemini/batch_score", cache_params, source="gemini")
+            if isinstance(cached, dict) and isinstance(cached.get("raw_text"), str):
+                raw_text = cached["raw_text"]
+
+        if raw_text is None:
+            prompt = self._build_gemini_prompt(jobs, candidate_context)
+            raw_text = self._call_gemini_with_retry(prompt)
+
         clean_json_str = self._extract_json_string(raw_text)
         score_entries = json.loads(clean_json_str)
+        if not isinstance(score_entries, list):
+            raise ValueError(f"Expected JSON array from Gemini, got {type(score_entries).__name__}")
 
-        # Map entries back to jobs
-        scored_jobs = []
-        score_map = {item.get("job_id", i): item for i, item in enumerate(score_entries)}
+        score_map: Dict[int, Dict[str, Any]] = {}
+        for fallback_idx, item in enumerate(score_entries):
+            if not isinstance(item, dict):
+                continue
+            raw_id = item.get("job_id", fallback_idx)
+            try:
+                norm_id = int(raw_id)
+            except (TypeError, ValueError):
+                continue
+            if 0 <= norm_id < len(jobs):
+                score_map[norm_id] = item
 
+        validated_jobs: Dict[int, Dict[str, Any]] = {}
         for i, job in enumerate(jobs):
-            score_data = score_map.get(i, {})
-            url = (job.get("job_url") or job.get("url") or "").strip()
-            job_hash = compute_url_hash(url) if url else hashlib.sha256(job.get("title", "").encode("utf-8")).hexdigest()
+            score_data = score_map.get(i)
+            rel_score = self._validate_gemini_score_entry(score_data)
+            if rel_score is None:
+                logger.warning(
+                    f"[ScoringService] Invalid or missing Gemini entry for job index {i} "
+                    f"('{job.get('title', '')}'); excluding from Gemini results."
+                )
+                continue
 
-            # Structured components
-            rel_score = float(score_data.get("match_score") or score_data.get("relevance_score", 6.0))
-            rel_score = max(0.0, min(10.0, round(rel_score, 1)))
+            job_hash = resolve_job_hash(job)
 
             edu_comp = score_data.get("education_compatibility")
             if not isinstance(edu_comp, dict):
@@ -393,32 +529,56 @@ class ScoringService:
                     "details": "Evaluated against 0-2 years candidate profile."
                 }
 
-            explanation = score_data.get("explanation") or score_data.get("reasoning", "Evaluated by Gemini AI Engine.")
-            recommendation = score_data.get("recommendation", "APPLY" if rel_score >= cfg.MATCH_SCORE_THRESHOLD else "SKIP")
+            matched_skills = score_data.get("matched_skills")
+            if not isinstance(matched_skills, list):
+                matched_skills = []
+            missing_skills = score_data.get("missing_skills")
+            if not isinstance(missing_skills, list):
+                missing_skills = []
+
+            try:
+                skills_ratio = max(0.0, min(1.0, float(score_data.get("skills_match_ratio", 0.5))))
+            except (TypeError, ValueError):
+                skills_ratio = 0.5
+
+            explanation = score_data.get("explanation") or score_data.get("reasoning") or "Evaluated by Gemini AI Engine."
+            recommendation = score_data.get("recommendation") or ("APPLY" if rel_score >= cfg.MATCH_SCORE_THRESHOLD else "SKIP")
 
             scored_job = dict(job)
             scored_job["job_hash"] = job_hash
             scored_job["relevance_score"] = rel_score
             scored_job["match_score"] = rel_score
-            scored_job["skills_match_ratio"] = float(score_data.get("skills_match_ratio", 0.5))
+            scored_job["skills_match_ratio"] = skills_ratio
             scored_job["experience_match"] = bool(exp_comp.get("compatible", True))
             scored_job["location_match"] = bool(score_data.get("location_match", True))
-            scored_job["matched_skills"] = score_data.get("matched_skills", [])
-            scored_job["missing_skills"] = score_data.get("missing_skills", [])
-            scored_job["required_skills_match"] = score_data.get("required_skills_match", scored_job["matched_skills"])
+            scored_job["matched_skills"] = matched_skills
+            scored_job["missing_skills"] = missing_skills
+            scored_job["required_skills_match"] = score_data.get("required_skills_match", matched_skills)
             scored_job["preferred_skills_match"] = score_data.get("preferred_skills_match", [])
             scored_job["education_compatibility"] = edu_comp
             scored_job["experience_compatibility"] = exp_comp
             scored_job["explanation"] = explanation
             scored_job["reasoning"] = explanation
             scored_job["recommendation"] = recommendation
-            scored_job["skills_gap_analysis"] = score_data.get("skills_gap_analysis", f"Missing skills: {', '.join(scored_job['missing_skills'][:5])}")
+            scored_job["skills_gap_analysis"] = score_data.get("skills_gap_analysis", f"Missing skills: {', '.join(missing_skills[:5])}")
             scored_job["raw_gemini_response"] = raw_text[:2000]
             scored_job["scoring_engine"] = "gemini"
             scored_job["is_ai_generated"] = True
-            scored_jobs.append(scored_job)
+            validated_jobs[i] = scored_job
 
-        return scored_jobs
+        if self.api_cache and len(validated_jobs) == len(jobs) and validated_jobs:
+            self.api_cache.set("gemini/batch_score", cache_params, {"raw_text": raw_text}, source="gemini", ttl_seconds=43200)
+
+        return validated_jobs
+
+    def _batch_score_with_gemini(
+        self,
+        jobs: List[Dict[str, Any]],
+        candidate_context: Dict[str, Any]
+    ) -> List[Dict[str, Any]]:
+        """Execute batched structured scoring via Gemini and return validated entries in order."""
+        indexed = self._batch_score_with_gemini_indexed(jobs, candidate_context)
+        return [indexed[i] for i in sorted(indexed.keys())]
 
     def _build_gemini_prompt(self, jobs: List[Dict[str, Any]], candidate_context: Dict[str, Any]) -> str:
         """Construct a rigorous prompt enforcing structured JSON evaluation without hallucinations."""
@@ -680,60 +840,108 @@ Schema example:
         candidate_context: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
         """
-        Generate a highly personalized, professional cold email tailored to the role.
-        STRICT TRUTH REQUIREMENT: Never invent qualifications. Highlight actual projects:
-        EduNexora AI, Customer Purchase Analysis, AI-Powered Attendance Management.
+        Generate a highly personalized, professional cold email tailored to the target role
+        and recipient HR contact. Never applies for the HR contact's own job title.
+        STRICT TRUTH REQUIREMENT: Uses only verified profile & resume qualifications.
         """
         ctx = candidate_context or self._get_candidate_context()
+        raw_profile = cfg.load_user_profile() or {}
+        personal = raw_profile.get("personal", {}) if isinstance(raw_profile, dict) else {}
+        edu = raw_profile.get("education", {}) if isinstance(raw_profile, dict) else {}
         identity = ctx.get("candidate_identity", {})
-        cand_name = identity.get("name", "Manoj Kumar Mandal")
-        cand_email = identity.get("email", "manojkumarmandal1111@gmail.com")
-        cand_degree = identity.get("education", "B.Tech in Computer Science and Engineering")
-        cand_college = identity.get("college", "Satya Sai Engineering College Balasore, Odisha")
 
-        job_title = job.get("title") or job.get("job_title") or "AI / Software Engineer"
-        company_name = job.get("company") or "the Team"
+        cand_name = (personal.get("name") or identity.get("name") or "Manoj Kumar Mandal").strip()
+        cand_email = (personal.get("email") or identity.get("email") or "manojkumarmandal1111@gmail.com").strip()
+        cand_phone = (personal.get("phone") or identity.get("phone") or "+91-8404970494").strip()
+        cand_degree = (edu.get("degree") or "B.Tech in Computer Science and Engineering").strip()
+        cand_college = (edu.get("college") or identity.get("college") or "Satya Sai Engineering College Balasore, Odisha").strip()
+        cand_year = str(edu.get("year") or "2026").strip()
+        cand_cgpa = str(edu.get("cgpa") or "8.01/10").strip()
+        github_url = (personal.get("github_url") or "https://github.com/manoj333565").strip()
+        linkedin_url = (personal.get("linkedin_url") or "https://www.linkedin.com/in/manoj-kumar-59668527a/").strip()
+
+        target_role = (
+            job.get("target_role")
+            or job.get("title")
+            or job.get("job_title")
+            or "AI/ML & Python Developer"
+        ).strip()
+        company_name = (job.get("company") or "your team").strip()
+        recipient_name = (job.get("recipient_name") or "").strip()
+        recipient_designation = (job.get("recipient_designation") or "").strip()
         desc = (job.get("description") or "")[:800]
 
-        # Check API response cache first
+        generic_names = {"", "hiring manager", "hiring team", "talent lead", "hr team", "recruiter"}
+        has_named_recipient = recipient_name.lower() not in generic_names
+        salutation = f"Hi {recipient_name}," if has_named_recipient else f"Hi {company_name} Hiring Team,"
+
+        cache_params = {
+            "company": company_name,
+            "target_role": target_role,
+            "recipient_name": recipient_name,
+            "recipient_designation": recipient_designation,
+            "desc": desc[:300],
+            "skill_format_v": 2,
+        }
+
+        skill_groups = self._format_candidate_skill_groups(ctx, raw_profile)
+        proficient_str = skill_groups["proficient_str"]
+        intermediate_str = skill_groups["intermediate_str"]
+        learning_str = skill_groups["learning_str"]
+        resume_quals_str = skill_groups["resume_quals_str"]
+
+        # Check API response cache first (scoped by individual recipient + designation + company + target role)
         if self.api_cache:
             cached_email = self.api_cache.get(
                 "gemini/recruiter_email",
-                {"company": company_name, "title": job_title, "desc": desc[:300]},
+                cache_params,
                 source="gemini"
             )
             if cached_email:
                 return cached_email
 
+        role_context_line = (
+            f"Given your role as {recipient_designation} at {company_name}, I wanted to connect regarding entry-level {target_role} or internship opportunities on your team."
+            if recipient_designation
+            else f"I am reaching out to express my interest in entry-level {target_role} or internship opportunities at {company_name}."
+        )
+        clean_cgpa = cand_cgpa.replace("(CGPA)", "").replace("CGPA", "").strip()
+        cgpa_label = f"CGPA: {clean_cgpa}" if clean_cgpa else "CGPA: 8.01/10"
+
         # 1. Try Gemini generation if available
         if not self.mock_mode and self._client:
             prompt = f"""
-Write a concise, compelling 3-paragraph cold outreach email from the candidate to a hiring manager/recruiter.
+Write a concise, respectful 3-paragraph cold outreach email from the candidate to a specific HR/recruiting leader.
 CRITICAL CONSTRAINT: Use ONLY the candidate's actual qualifications. Do NOT invent work experience, companies, or degrees.
 
 CANDIDATE:
 - Name: {cand_name}
 - Email: {cand_email}
-- Degree: {cand_degree} from {cand_college} (CGPA: 8.01/10)
+- Education: Final-year {cand_degree} ({cand_year}) at {cand_college} ({cand_cgpa})
+- Group A — Verified Proficiency (ONLY assign proficiency labels to these):
+  * Proficient: {proficient_str}
+  * Intermediate: {intermediate_str}
+  * Learning: {learning_str} (never claim expertise in Learning tier skills)
+- Group B — Additional Skills Listed in Resume Qualifications (list separately WITHOUT inventing proficiency levels):
+  * {resume_quals_str}
 - Core Projects:
-  1. EduNexora AI (96% accuracy AI student performance prediction with Streamlit, Random Forest, SHAP explainable AI)
-  2. Customer Purchase & Shopping Behavior Analysis (3900 records, PostgreSQL, Power BI dashboard)
-  3. AI-Powered Attendance Management System (Real-time face recognition with OpenCV, LBPH, MySQL)
-- Key Achievements: GeeksforGeeks institute Rank 1, LeetCode 250+ problems solved, Oracle Cloud GenAI Certified.
-- Core Skills: Python, SQL, Machine Learning, Deep Learning, NLP, RAG, Agentic AI, FastAPI.
+  1. EduNexora AI (96% accuracy AI student performance prediction with Python, Streamlit, Scikit-learn, Random Forest, SHAP explainable AI)
+  2. Customer Purchase & Shopping Behavior Analysis (3,900 records analyzed with Python, Pandas, PostgreSQL, Power BI)
+  3. AI-Powered Attendance Management System (Real-time face recognition with Python, OpenCV, LBPH, MySQL)
+- Experience & Achievements: GeeksforGeeks Campus Ambassador Intern (June 2024–June 2025), GeeksforGeeks Institute Rank 1, LeetCode 250+ problems solved, Oracle Cloud GenAI Certified.
+- Links: GitHub ({github_url}), LinkedIn ({linkedin_url})
 
-TARGET ROLE:
-- Title: {job_title}
+RECIPIENT & TARGET:
+- Recipient Name: {recipient_name or 'Hiring Team'}
+- Recipient Designation: {recipient_designation or 'Recruiting Team'}
 - Company: {company_name}
-- Job Description Summary: {desc}
+- Candidate Target Role Being Sought: {target_role}
+- Additional Context: {desc}
 
 REQUIREMENTS:
-1. Subject line: Engaging and clear (e.g. "Application for {job_title} — {cand_name}").
-2. Body:
-   - Paragraph 1: Express strong interest in {job_title} at {company_name} and connect candidate's background to their technical focus.
-   - Paragraph 2: Highlight relevant real projects (EduNexora AI, Customer Purchase Analysis, or AI Attendance System) and proven problem-solving track record (GFG Rank 1, 250+ LeetCode).
-   - Paragraph 3: Mention attached resume, professional links, and propose a brief conversation.
-3. Keep the tone professional, polite, and confident.
+1. Address the recipient personally ("{salutation}"). Never apply for the recipient's own HR title ({recipient_designation}); pitch the candidate for "{target_role}".
+2. Subject line: Clear and specific to {target_role} at {company_name} (include "{cand_name}").
+3. Keep projects and skills strictly accurate. Present "Verified Proficiency" (Proficient / Intermediate / Learning) separately from "Additional Skills Listed in Resume Qualifications", and NEVER invent or assign proficiency levels to Group B resume skills. Include GitHub ({github_url}) and LinkedIn ({linkedin_url}), mention attached resume, and end with an explicit unsubscribe line ('To unsubscribe from future direct communications, reply with "Unsubscribe".').
 
 OUTPUT FORMAT:
 Respond with a strict JSON object:
@@ -746,24 +954,29 @@ Respond with a strict JSON object:
             try:
                 raw = self._call_gemini_with_retry(prompt)
                 clean_json = self._extract_json_string(raw)
-                # Parse single JSON object if enclosed in brackets or bare
                 if clean_json.startswith("[") and clean_json.endswith("]"):
                     data = json.loads(clean_json)[0]
                 else:
                     data = json.loads(clean_json)
 
                 if data.get("subject") and data.get("body_text"):
+                    b_text = data["body_text"]
+                    b_html = data.get("body_html") or f"<p>{b_text.replace(chr(10), '<br>')}</p>"
+                    if "unsubscribe" not in b_text.lower():
+                        b_text = b_text.rstrip() + '\n\nTo unsubscribe from future direct communications, reply with "Unsubscribe".'
+                    if "unsubscribe" not in b_html.lower():
+                        b_html = b_html.rstrip() + '<p style="font-size:12px;color:#64748b;">To unsubscribe from future direct communications, reply with &quot;Unsubscribe&quot;.</p>'
                     result = {
                         "subject": data["subject"],
-                        "body_text": data["body_text"],
-                        "body_html": data.get("body_html") or f"<p>{data['body_text'].replace(chr(10), '<br>')}</p>",
+                        "body_text": b_text,
+                        "body_html": b_html,
                         "is_ai_generated": True,
                         "model_used": self.model_name
                     }
                     if self.api_cache:
                         self.api_cache.set(
                             "gemini/recruiter_email",
-                            {"company": company_name, "title": job_title, "desc": desc[:300]},
+                            cache_params,
                             result,
                             source="gemini",
                             ttl_seconds=86400
@@ -773,29 +986,50 @@ Respond with a strict JSON object:
                 logger.warning(f"[ScoringService] Gemini cold-email generation failed: {e}. Using deterministic fallback.")
 
         # 2. Deterministic Personalized Template Fallback (100% truth-preserving)
-        subject = f"Application for {job_title} — {cand_name} (B.Tech CSE | AI/ML Engineer)"
-        body_text = f"""Hi {company_name} Hiring Team,
+        subject = f"{target_role} Inquiry for {company_name} — {cand_name} (B.Tech CSE {cand_year})"
+        body_text = f"""{salutation}
 
-I am writing to express my strong enthusiasm for the {job_title} position at {company_name}. As a Computer Science graduate from {cand_college} (CGPA: 8.01/10) specializing in Machine Learning, NLP, and Agentic AI systems, I have built production-grade AI solutions and high-performance Python pipelines that directly match your requirements.
+{role_context_line} I am a final-year {cand_degree} ({cand_year}) student at {cand_college} ({cgpa_label}), specializing in Machine Learning, Generative AI, NLP, and Python development.
 
-In my recent projects, I developed EduNexora AI—an explainable AI student performance prediction platform achieving 96% accuracy using Random Forest and SHAP—as well as an AI-Powered Attendance Management System using OpenCV and LBPH face recognition. Furthermore, I hold the #1 Institute Rank on GeeksforGeeks with 250+ solved algorithmic problems on LeetCode, demonstrating solid data structure fundamentals and fast execution.
+In my recent projects, I built EduNexora AI (96% accuracy prediction platform using Python, Scikit-learn, Random Forest, SHAP, and Streamlit), Customer Purchase Analysis (3,900 records using PostgreSQL and Power BI), and an AI-Powered Attendance Management System (OpenCV, LBPH, MySQL). I also served as GeeksforGeeks Campus Ambassador (2024–2025), hold Institute Rank 1 on GeeksforGeeks with 250+ LeetCode problems solved, and am Oracle Cloud Generative AI Certified.
 
-I have attached my resume for your review. I would welcome the opportunity to discuss how my hands-on ML and Python skills can contribute to {company_name}'s engineering initiatives.
+Verified Proficiency:
+- Proficient: {proficient_str}
+- Intermediate: {intermediate_str}
+- Learning: {learning_str}
+
+Additional Skills Listed in Resume Qualifications:
+- {resume_quals_str}
+
+My resume is attached for your review. I would appreciate the opportunity to connect regarding suitable entry-level or intern roles with the engineering team at {company_name}.
 
 Best regards,
 {cand_name}
-{cand_email} | +91 8404970494
-GitHub: https://github.com/manoj-kumar-mandal | LinkedIn: https://www.linkedin.com/in/manoj-kumar-mandal
-"""
+{cand_email} | {cand_phone}
+GitHub: {github_url}
+LinkedIn: {linkedin_url}
+
+To unsubscribe from future direct communications, reply with "Unsubscribe"."""
+
+        esc = html.escape
         body_html = f"""<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; color: #1e293b; line-height: 1.6; max-width: 600px;">
-  <p>Hi {company_name} Hiring Team,</p>
-  <p>I am writing to express my strong enthusiasm for the <strong>{job_title}</strong> position at <strong>{company_name}</strong>. As a Computer Science graduate from <em>{cand_college}</em> (CGPA: 8.01/10) specializing in Machine Learning, NLP, and Agentic AI systems, I have built production-grade AI solutions and high-performance Python pipelines that directly match your requirements.</p>
-  <p>In my recent projects, I developed <strong>EduNexora AI</strong>—an explainable AI student performance prediction platform achieving 96% accuracy using Random Forest and SHAP—as well as an <strong>AI-Powered Attendance Management System</strong> using OpenCV and LBPH face recognition. Furthermore, I hold the <strong>#1 Institute Rank on GeeksforGeeks</strong> with <strong>250+ solved algorithmic problems</strong> on LeetCode, demonstrating solid data structure fundamentals and fast execution.</p>
-  <p>I have attached my resume for your review. I would welcome the opportunity to discuss how my hands-on ML and Python skills can contribute to {company_name}'s engineering initiatives.</p>
+  <p>{esc(salutation)}</p>
+  <p>{esc(role_context_line)} I am a final-year <strong>{esc(cand_degree)} ({esc(cand_year)})</strong> student at <em>{esc(cand_college)}</em> ({esc(cgpa_label)}), specializing in Machine Learning, Generative AI, NLP, and Python development.</p>
+  <p>In my recent projects, I built <strong>EduNexora AI</strong> (96% accuracy using Python, Scikit-learn, Random Forest, SHAP, and Streamlit), <strong>Customer Purchase Analysis</strong> (3,900 records using PostgreSQL and Power BI), and an <strong>AI-Powered Attendance Management System</strong> (OpenCV, LBPH, MySQL). I also served as GeeksforGeeks Campus Ambassador (2024–2025), hold <strong>Institute Rank 1</strong> on GeeksforGeeks with <strong>250+ LeetCode problems solved</strong>, and am Oracle Cloud Generative AI Certified.</p>
+  <p style="margin-bottom:4px;"><strong>Verified Proficiency:</strong></p>
+  <ul style="margin-top:0;">
+    <li><strong>Proficient:</strong> {esc(proficient_str)}</li>
+    <li><strong>Intermediate:</strong> {esc(intermediate_str)}</li>
+    <li><strong>Learning:</strong> {esc(learning_str)}</li>
+  </ul>
+  <p style="margin-bottom:4px;"><strong>Additional Skills Listed in Resume Qualifications:</strong></p>
+  <p style="margin-top:0;">{esc(resume_quals_str)}</p>
+  <p>My resume is attached for your review. I would appreciate the opportunity to connect regarding suitable entry-level or intern roles with the engineering team at <strong>{esc(company_name)}</strong>.</p>
   <p>Best regards,<br>
-  <strong>{cand_name}</strong><br>
-  <a href="mailto:{cand_email}" style="color: #1a56db;">{cand_email}</a> | +91 8404970494<br>
-  <a href="https://github.com/manoj-kumar-mandal" style="color: #1a56db;">GitHub</a> | <a href="https://www.linkedin.com/in/manoj-kumar-mandal" style="color: #1a56db;">LinkedIn</a></p>
+  <strong>{esc(cand_name)}</strong><br>
+  <a href="mailto:{esc(cand_email)}" style="color: #1a56db;">{esc(cand_email)}</a> | {esc(cand_phone)}<br>
+  <a href="{esc(github_url)}" style="color: #1a56db;">GitHub</a> | <a href="{esc(linkedin_url)}" style="color: #1a56db;">LinkedIn</a></p>
+  <p style="font-size:12px;color:#64748b;">To unsubscribe from future direct communications, reply with &quot;Unsubscribe&quot;.</p>
 </div>"""
 
         return {
@@ -804,6 +1038,49 @@ GitHub: https://github.com/manoj-kumar-mandal | LinkedIn: https://www.linkedin.c
             "body_html": body_html,
             "is_ai_generated": False,
             "model_used": "deterministic_truth_preserving_template"
+        }
+
+    @staticmethod
+    def _format_candidate_skill_groups(
+        ctx: Dict[str, Any],
+        raw_profile: Dict[str, Any],
+    ) -> Dict[str, str]:
+        """Separate verified proficiency skills from unrated resume qualifications."""
+        vp = ctx.get("verified_skills_by_proficiency") or {}
+        raw_vp = raw_profile.get("verified_skills", {}) if isinstance(raw_profile, dict) else {}
+
+        proficient = list(raw_vp.get("proficient") or vp.get("Proficient") or ["RAG", "Agentic AI", "Vector Databases"])
+        intermediate = list(raw_vp.get("intermediate") or vp.get("Intermediate") or ["LangChain", "LangGraph", "Hugging Face / Transformers", "FastAPI"])
+        learning = list(raw_vp.get("learning") or vp.get("Learning") or ["Docker", "PyTorch", "TensorFlow"])
+
+        verified_lower = {s.strip().lower() for s in (proficient + intermediate + learning) if isinstance(s, str)}
+
+        hist_quals = (raw_profile.get("resume_qualifications") if isinstance(raw_profile, dict) else None) or ctx.get("historical_resume_skills") or {}
+        collected_resume_skills: List[str] = []
+        if isinstance(hist_quals, dict):
+            # Ordered so core technical skills appear cleanly without claiming unverified proficiency
+            preferred_order = ("languages", "databases", "libraries_frameworks", "machine_learning_ai")
+            priority_highlight = ("Python", "SQL", "PostgreSQL", "MySQL", "SQLite", "Scikit-learn", "MLOps")
+            raw_items: List[str] = []
+            for key in preferred_order:
+                vals = hist_quals.get(key) or []
+                if isinstance(vals, list):
+                    raw_items.extend([str(v).strip() for v in vals if str(v).strip()])
+            raw_lower_map = {item.lower(): item for item in raw_items}
+            seen = set()
+            for item in priority_highlight:
+                if item.lower() in raw_lower_map and item.lower() not in verified_lower and item.lower() not in seen:
+                    collected_resume_skills.append(raw_lower_map[item.lower()])
+                    seen.add(item.lower())
+
+        if not collected_resume_skills:
+            collected_resume_skills = ["Python", "SQL", "PostgreSQL", "MySQL", "SQLite", "Scikit-learn", "MLOps"]
+
+        return {
+            "proficient_str": ", ".join(proficient),
+            "intermediate_str": ", ".join(intermediate),
+            "learning_str": ", ".join(learning),
+            "resume_quals_str": ", ".join(collected_resume_skills),
         }
 
     # ------------------------------------------------------------------
@@ -816,8 +1093,12 @@ GitHub: https://github.com/manoj-kumar-mandal | LinkedIn: https://www.linkedin.c
             return
 
         for job in scored_jobs:
+            job_hash = job.get("job_hash")
+            if not job_hash:
+                logger.warning(f"[ScoringService] Skipping DB score persistence for '{job.get('title')}': missing job_hash.")
+                continue
             score_data = {
-                "job_hash": job.get("job_hash"),
+                "job_hash": job_hash,
                 "relevance_score": job.get("relevance_score", 0.0),
                 "skills_match_ratio": job.get("skills_match_ratio", 0.0),
                 "experience_match": job.get("experience_match", True),
@@ -827,7 +1108,7 @@ GitHub: https://github.com/manoj-kumar-mandal | LinkedIn: https://www.linkedin.c
                 "reasoning": job.get("explanation") or job.get("reasoning", ""),
                 "raw_gemini_response": job.get("raw_gemini_response", ""),
                 "embedding_score": job.get("embedding_score"),
-                "llm_score": job.get("llm_score"),
+                "llm_score": job.get("llm_score") if job.get("is_ai_generated") else None,
                 "final_score": job.get("final_score", job.get("relevance_score", 0.0)),
             }
             try:

@@ -1,0 +1,65 @@
+name: Autohire.ai Daily Autonomous Pipeline
+
+on:
+  schedule:
+    # Daily at 03:30 UTC (09:00 IST)
+    - cron: "30 3 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run in safe dry-run mode (recommended)"
+        required: true
+        default: "true"
+        type: choice
+        options:
+          - "true"
+          - "false"
+
+jobs:
+  run-agent-pipeline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run unit verification suite (isolated)
+        env:
+          DASHBOARD_SECRET_KEY: ${{ secrets.DASHBOARD_SECRET_KEY || 'ci-test-secret-key' }}
+        run: |
+          pytest tests/test_dashboard_fixes.py tests/test_pipeline_fixes.py tests/test_scrapers.py -v
+
+      - name: Execute CareerPilot AI workflow (Safe Dry-Run)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          PERSONAL_EMAIL: ${{ secrets.PERSONAL_EMAIL }}
+          TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
+          MEM0_API_KEY: ${{ secrets.MEM0_API_KEY }}
+          DASHBOARD_SECRET_KEY: ${{ secrets.DASHBOARD_SECRET_KEY || 'ci-test-secret-key' }}
+          DASHBOARD_PASSWORD: ${{ secrets.DASHBOARD_PASSWORD || 'ci-admin-pass' }}
+          DRY_RUN: "true"
+          REQUIRE_HUMAN_APPROVAL: "true"
+        run: |
+          python main.py --dry-run
+
+      - name: Upload daily HTML report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: daily-executive-report
+          path: logs/reports/daily_report_*.html
+          if-no-files-found: ignore

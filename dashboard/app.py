@@ -14,11 +14,12 @@ Features:
 """
 
 import os
-from statistics import mode
+import re
 import sys
 import json
 import time
 import hmac
+import uuid
 import hashlib
 import logging
 import threading
@@ -39,8 +40,6 @@ from flask import (
 )
 from flask_cors import CORS
 from flask_wtf.csrf import CSRFProtect
-
-from tests.test_database import db
 
 # Add workspace root to sys.path
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -121,6 +120,7 @@ def add_security_headers(response):
 
 # ── Agent Execution & Log State ──────────────────────────────────────────────
 agent_running = False
+current_thread_id: Optional[str] = None
 agent_lock = threading.Lock()
 agent_log_buffer: List[str] = []
 MAX_BUFFER_LINES = 300
@@ -281,6 +281,7 @@ def api_stats():
         today_str = datetime.now().strftime("%Y-%m-%d")
         today_stats = db.get_daily_stats(today_str)
         drip_stats = db.get_pdf_hr_stats()
+        overview = db.get_outreach_overview_metrics()
         queue_counts = db.get_approval_queue_counts()
 
         # Calculate time until next scheduled run (09:00 IST)
@@ -309,6 +310,8 @@ def api_stats():
                 "total_hr_outreach_sent": all_time.get("total_hr_outreach_sent", 0),
                 "total_failed": all_time.get("total_failed", 0),
                 "total_failed_emails": all_time.get("total_failed_emails", 0),
+                "total_uncertain_emails": all_time.get("total_uncertain_emails", 0),
+                "synthetic_email_records": all_time.get("synthetic_email_records", 0),
                 "unique_companies": all_time.get("unique_companies", 0),
                 "avg_match_score": all_time.get("avg_match_score", 0.0),
             },
@@ -317,13 +320,14 @@ def api_stats():
                 "scraped": today_stats.get("total_scraped", 0),
                 "new": today_stats.get("total_new", 0),
                 "applied": today_stats.get("total_applied", 0),
-                "emailed": today_stats.get("total_emailed", 0),
+                "emailed": overview.get("sent_today", today_stats.get("total_emailed", 0)),
             },
             "drip": {
                 "total_contacts": drip_stats.get("total", 0),
                 "sent": drip_stats.get("sent", 0),
-                "sent_today": drip_stats.get("sent_today", 0),
-                "daily_limit": cfg.DAILY_DRIP_LIMIT,
+                "sent_today": overview.get("sent_today", 0),
+                "daily_limit": overview.get("daily_limit", cfg.DAILY_DRIP_LIMIT),
+                **overview,
             },
             "approval_queue": queue_counts,
             "system": {
@@ -467,10 +471,39 @@ def api_applications():
 @login_required
 def api_update_application_status(job_hash: str):
     """Manually update an application status with whitelist validation."""
+    db = None
     try:
-        data = request.get_json() or {}
-        new_status = data.get("status", "").strip().lower()
-        notes = data.get("notes", "Updated via SaaS Dashboard").strip()
+        clean_hash = (job_hash or "").strip()
+        if not clean_hash:
+            return jsonify({
+                "status": "error",
+                "message": "Invalid or missing job hash."
+            }), 400
+
+        data = request.get_json(silent=True)
+        if data is None:
+            data = {}
+        if not isinstance(data, dict):
+            return jsonify({
+                "status": "error",
+                "message": "A valid JSON object is required."
+            }), 400
+
+        raw_status = data.get("status", "")
+        if not isinstance(raw_status, str):
+            return jsonify({
+                "status": "error",
+                "message": "Status must be a string."
+            }), 400
+        new_status = raw_status.strip().lower()
+
+        raw_notes = data.get("notes", "Updated via SaaS Dashboard")
+        if not isinstance(raw_notes, str):
+            return jsonify({
+                "status": "error",
+                "message": "Notes must be a string."
+            }), 400
+        notes = raw_notes.strip()
 
         valid_app_statuses = {"new", "applied", "manual_required", "interview", "rejected", "failed", "email_sent"}
         if new_status not in valid_app_statuses:
@@ -479,17 +512,16 @@ def api_update_application_status(job_hash: str):
                 "message": f"Invalid status '{new_status}'. Allowed values: {sorted(list(valid_app_statuses))}"
             }), 400
 
-        
-            db = get_db()
+        db = get_db()
 
-            updated = db.update_application_status(
-                job_hash=job_hash,
-                status=new_status,
-                notes=notes
-            )
+        updated = db.update_application_status(
+            job_hash=clean_hash,
+            status=new_status,
+            notes=notes
+        )
 
-            if not updated:
-                return jsonify({
+        if not updated:
+            return jsonify({
                 "status": "error",
                 "message": "Application not found."
             }), 404
@@ -499,20 +531,60 @@ def api_update_application_status(job_hash: str):
             today_str = datetime.now().strftime("%Y-%m-%d")
             db.update_daily_stats(today_str, total_applied=1)
 
-
         return jsonify({
             "status": "success",
             "message": f"Application status updated to '{new_status}' successfully.",
-            "job_hash": job_hash,
+            "job_hash": clean_hash,
             "new_status": new_status
         })
     except Exception as e:
-
         logger.error(f"Error updating application status for {job_hash}: {e}")
         return jsonify({"status": "error", "message": str(e)}), 500
 
 
 # ── Human Approval Queue APIs (Safety Gate) ──────────────────────────────────
+
+def _resolve_approval_attachment_info(item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Build safe workspace-scoped attachment metadata for email approval items."""
+    item_type = item.get("item_type")
+    payload = item.get("preview_payload") if isinstance(item.get("preview_payload"), dict) else {}
+    raw_path = payload.get("attachment_path")
+    if item_type not in ("drip_email", "cold_email") and not raw_path:
+        return None
+
+    candidate_str = str(raw_path or cfg.RESUME_PATH)
+    base_dir = Path(cfg.BASE_DIR).resolve()
+    candidate_path = Path(candidate_str)
+    if not candidate_path.is_absolute():
+        candidate_path = (base_dir / candidate_path).resolve()
+    else:
+        candidate_path = candidate_path.resolve()
+
+    within_workspace = False
+    try:
+        candidate_path.relative_to(base_dir)
+        within_workspace = True
+    except ValueError:
+        within_workspace = False
+
+    exists = bool(within_workspace and candidate_path.is_file())
+    size_bytes = candidate_path.stat().st_size if exists else 0
+    is_pdf = False
+    if exists:
+        try:
+            with open(candidate_path, "rb") as rf:
+                is_pdf = rf.read(5).startswith(b"%PDF-")
+        except Exception:
+            is_pdf = False
+
+    return {
+        "filename": candidate_path.name if within_workspace else Path(candidate_str).name,
+        "path": str(raw_path or "data/resume.pdf"),
+        "exists": exists,
+        "size_bytes": size_bytes,
+        "is_pdf": is_pdf,
+    }
+
 
 @app.route("/api/approval-queue")
 @login_required
@@ -520,9 +592,13 @@ def api_approval_queue():
     """Retrieve pending actions awaiting human review."""
     try:
         status = request.args.get("status", "pending").strip().lower()
-        limit = int(request.args.get("limit", 50))
+        limit = min(500, max(1, int(request.args.get("limit", 100))))
         db = get_db()
         items = db.get_approval_queue(status=status, limit=limit)
+        for item in items:
+            att = _resolve_approval_attachment_info(item)
+            if att is not None:
+                item["attachment_info"] = att
         counts = db.get_approval_queue_counts()
 
         return jsonify({
@@ -534,6 +610,28 @@ def api_approval_queue():
     except Exception as e:
         logger.error(f"Error loading approval queue: {e}")
         return jsonify({"status": "error", "items": [], "counts": {}}), 500
+
+
+@app.route("/api/approval-queue/<int:item_id>")
+@login_required
+def api_get_approval_item(item_id: int):
+    """Retrieve complete review details for a specific approval queue item."""
+    try:
+        if item_id <= 0:
+            return jsonify({"status": "error", "message": "A valid positive approval item ID is required."}), 400
+        db = get_db()
+        item = db.get_approval_queue_item(item_id)
+        if not item:
+            return jsonify({"status": "error", "message": f"Approval item #{item_id} not found."}), 404
+        att = _resolve_approval_attachment_info(item)
+        if att is not None:
+            item["attachment_info"] = att
+        return jsonify({"status": "success", "item": item})
+    except ValueError as exc:
+        return jsonify({"status": "error", "message": str(exc)}), 400
+    except Exception as e:
+        logger.error(f"Error fetching approval item #{item_id}: {e}")
+        return jsonify({"status": "error", "message": "Failed to fetch approval item."}), 500
 
 
 @app.route("/api/approval-queue/<int:item_id>/decide", methods=["POST"])
@@ -733,10 +831,11 @@ def api_bulk_decide_approval():
 @app.route("/api/drip-stats")
 @login_required
 def api_drip_stats():
-    """Fetch status for the verified HR contacts drip outreach campaign."""
+    """Fetch accurate status and 10-point breakdown for the HR contacts drip outreach campaign."""
     try:
         db = get_db()
         stats = db.get_pdf_hr_stats()
+        overview = db.get_outreach_overview_metrics()
         total = stats.get("total", 0)
         sent = stats.get("sent", 0)
         remaining = max(0, total - sent)
@@ -746,13 +845,212 @@ def api_drip_stats():
             "status": "success",
             "total_contacts": total,
             "sent": sent,
-            "sent_today": stats.get("sent_today", 0),
+            "sent_today": overview.get("sent_today", 0),
             "remaining": remaining,
             "percentage_complete": percent,
-            "daily_quota": cfg.DAILY_DRIP_LIMIT,
+            "daily_quota": overview.get("daily_limit", cfg.DAILY_DRIP_LIMIT),
+            **overview,
         })
     except Exception as e:
         logger.error(f"Error fetching drip stats: {e}")
+        return jsonify({"status": "error", "message": str(e)}), 500
+
+
+@app.route("/api/outreach/logs")
+@login_required
+def api_outreach_logs():
+    """Fetch recent email outreach dispatches and approved items awaiting explicit dispatch."""
+    try:
+        try:
+            limit = min(100, max(1, int(request.args.get("limit", 50))))
+        except (ValueError, TypeError):
+            limit = 50
+        db = get_db()
+        payload = db.get_recent_outreach_logs(limit=limit)
+        overview = db.get_outreach_overview_metrics()
+        return jsonify({
+            "status": "success",
+            **payload,
+            "overview": overview,
+            "dry_run": cfg.DRY_RUN,
+        })
+    except Exception as e:
+        logger.error(f"Error fetching outreach logs: {e}")
+        return jsonify({"status": "error", "message": str(e)}), 500
+
+
+@app.route("/api/drip/dispatch/<int:queue_id>", methods=["POST"])
+@login_required
+def api_dispatch_single_drip(queue_id: int):
+    """Explicitly dispatch ONLY the exact requested approved drip_email queue item via DripService."""
+    try:
+        if queue_id <= 0:
+            return jsonify({"status": "error", "message": "Invalid queue_id."}), 400
+        from services.drip_service import DripService
+        db = get_db()
+        drip = DripService(
+            db_manager=db,
+            dry_run=bool(cfg.DRY_RUN),
+            require_approval=bool(cfg.REQUIRE_HUMAN_APPROVAL),
+        )
+        result = drip.send_approved_drip(queue_id)
+        return jsonify({
+            "status": "success",
+            "queue_id": queue_id,
+            "dispatch_result": result,
+            "dry_run": bool(cfg.DRY_RUN),
+        })
+    except PermissionError as exc:
+        return jsonify({"status": "error", "message": str(exc)}), 403
+    except ValueError as exc:
+        return jsonify({"status": "error", "message": str(exc)}), 400
+    except RuntimeError as exc:
+        return jsonify({"status": "error", "message": str(exc)}), 409
+    except Exception as exc:
+        logger.error(f"Error dispatching drip queue #{queue_id}: {exc}")
+        return jsonify({"status": "error", "message": str(exc)}), 500
+
+
+@app.route("/api/outreach/dispatch/<int:queue_id>", methods=["POST"])
+@login_required
+def api_dispatch_single_outreach(queue_id: int):
+    """
+    Explicitly dispatch ONLY the exact requested approved queue item (drip_email or cold_email).
+    Never triggers batch dispatch.
+    """
+    try:
+        if queue_id <= 0:
+            return jsonify({"status": "error", "message": "Invalid queue_id."}), 400
+        db = get_db()
+        with db._get_conn() as conn:
+            row = conn.execute(
+                "SELECT id, item_type, status FROM approval_queue WHERE id = ?",
+                (queue_id,),
+            ).fetchone()
+        if not row:
+            return jsonify({"status": "error", "message": f"Queue item #{queue_id} not found."}), 404
+        item_type = row["item_type"]
+        if item_type == "drip_email":
+            from services.drip_service import DripService
+            svc = DripService(
+                db_manager=db,
+                dry_run=bool(cfg.DRY_RUN),
+                require_approval=bool(cfg.REQUIRE_HUMAN_APPROVAL),
+            )
+            result = svc.send_approved_drip(queue_id)
+        elif item_type == "cold_email":
+            from services.email_service import EmailService
+            svc = EmailService(
+                db_manager=db,
+                dry_run=bool(cfg.DRY_RUN),
+                require_approval=bool(cfg.REQUIRE_HUMAN_APPROVAL),
+            )
+            result = svc.send_approved_outreach(queue_id)
+        else:
+            return jsonify({
+                "status": "error",
+                "message": f"Queue item #{queue_id} has unsupported type '{item_type}' for outreach dispatch."
+            }), 403
+
+        return jsonify({
+            "status": "success",
+            "queue_id": queue_id,
+            "item_type": item_type,
+            "dispatch_result": result,
+            "dry_run": bool(cfg.DRY_RUN),
+        })
+    except PermissionError as exc:
+        return jsonify({"status": "error", "message": str(exc)}), 403
+    except ValueError as exc:
+        return jsonify({"status": "error", "message": str(exc)}), 400
+    except RuntimeError as exc:
+        return jsonify({"status": "error", "message": str(exc)}), 409
+    except Exception as exc:
+        logger.error(f"Error dispatching outreach queue #{queue_id}: {exc}")
+        return jsonify({"status": "error", "message": str(exc)}), 500
+
+
+@app.route("/api/drip/dispatch-approved", methods=["POST"])
+@login_required
+def api_dispatch_approved_drip_batch():
+    """Explicitly dispatch eligible approved drip_email items up to remaining daily capacity."""
+    try:
+        data = request.get_json(silent=True) or {}
+        if not isinstance(data, dict):
+            return jsonify({"status": "error", "message": "A valid JSON object is required."}), 400
+        limit_val = data.get("limit")
+        if limit_val is not None:
+            try:
+                limit_val = max(1, min(int(limit_val), int(getattr(cfg, "MAX_EMAILS_PER_DAY", 15))))
+            except (ValueError, TypeError):
+                return jsonify({"status": "error", "message": "limit must be a positive integer."}), 400
+
+        from services.drip_service import DripService
+        db = get_db()
+        drip = DripService(
+            db_manager=db,
+            dry_run=bool(cfg.DRY_RUN),
+            require_approval=bool(cfg.REQUIRE_HUMAN_APPROVAL),
+        )
+        summary = drip.dispatch_approved_batch(limit=limit_val)
+        return jsonify({
+            "status": "success",
+            "summary": summary,
+            "dry_run": bool(cfg.DRY_RUN),
+        })
+    except Exception as exc:
+        logger.error(f"Error running drip batch dispatch: {exc}")
+        return jsonify({"status": "error", "message": str(exc)}), 500
+
+
+@app.route("/api/report")
+@app.route("/api/report/latest")
+@login_required
+def api_latest_daily_report():
+    """Return the latest daily HTML executive report inline (or generate a safe preview)."""
+    try:
+        refresh = request.args.get("refresh", "0").strip().lower() in ("1", "true", "yes")
+        reports_dir = Path(cfg.BASE_DIR) / "logs" / "reports"
+        reports_dir.mkdir(parents=True, exist_ok=True)
+
+        html_files = sorted(reports_dir.glob("daily_report_*.html"), reverse=True)
+        if not refresh and html_files:
+            latest_html = html_files[0]
+            date_str = latest_html.stem.replace("daily_report_", "")
+            json_file = latest_html.with_suffix(".json")
+            metrics = {}
+            generated_at = datetime.fromtimestamp(latest_html.stat().st_mtime).isoformat()
+            if json_file.exists():
+                try:
+                    payload = json.loads(json_file.read_text(encoding="utf-8"))
+                    metrics = payload.get("metrics", {})
+                    generated_at = payload.get("generated_at", generated_at)
+                except Exception:
+                    pass
+            return jsonify({
+                "status": "success",
+                "date": date_str,
+                "filename": latest_html.name,
+                "generated_at": generated_at,
+                "html_content": latest_html.read_text(encoding="utf-8"),
+                "metrics": metrics,
+                "dry_run": True,
+            })
+
+        from services.report_service import ReportService
+        report_svc = ReportService(db_manager=get_db(), dry_run=True)
+        report_res = report_svc.generate_daily_report(send_email=False, dry_run=True)
+        return jsonify({
+            "status": "success",
+            "date": report_res.get("date"),
+            "filename": Path(report_res.get("html_path", "daily_report.html")).name,
+            "generated_at": datetime.now().isoformat(),
+            "html_content": report_res.get("html_content", ""),
+            "metrics": report_res.get("metrics", {}),
+            "dry_run": True,
+        })
+    except Exception as e:
+        logger.error(f"Error loading latest daily report: {e}")
         return jsonify({"status": "error", "message": str(e)}), 500
 
 
@@ -1051,7 +1349,7 @@ def _append_log(msg: str):
 @login_required
 def api_agent_run():
     """Trigger the LangGraph autonomous job agent in a background thread (rate limited)."""
-    global agent_running
+    global agent_running, current_thread_id
 
     client_ip = request.remote_addr or "127.0.0.1"
     if not agent_run_limiter.is_allowed(client_ip):
@@ -1061,6 +1359,28 @@ def api_agent_run():
             "message": "Agent execution rate limit exceeded. Please wait 60 seconds."
         }), 429
 
+    payload = request.get_json(silent=True)
+    if payload is None:
+        payload = {}
+    if not isinstance(payload, dict):
+        return jsonify({
+            "status": "error",
+            "message": "A valid JSON object is required."
+        }), 400
+
+    req_thread_id = payload.get("thread_id")
+    if req_thread_id is not None:
+        if not isinstance(req_thread_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{4,64}", req_thread_id.strip()):
+            return jsonify({
+                "status": "error",
+                "message": "Invalid thread_id format."
+            }), 400
+        run_thread_id = req_thread_id.strip()
+        is_resume = True
+    else:
+        run_thread_id = f"dash_{uuid.uuid4().hex[:12]}"
+        is_resume = False
+
     with agent_lock:
         if agent_running:
             return jsonify({
@@ -1068,7 +1388,7 @@ def api_agent_run():
                 "message": "Agent execution is already in progress. Please wait for current run to conclude."
             }), 400
         agent_running = True
-
+        current_thread_id = run_thread_id
 
     # Force safe execution; never accept a live-mode API override
     cfg.DRY_RUN = True
@@ -1077,28 +1397,66 @@ def api_agent_run():
 
     def _execute_agent_workflow():
         global agent_running
-        _append_log(f"🚀 [AGENT TRIGGERED] Candidate: {cfg.CANDIDATE_NAME} | Mode: {'DRY-RUN SAFE' if dry_run else 'LIVE SUBMISSION'}")
+        _append_log(
+            f"🚀 [AGENT TRIGGERED] Thread ID: {run_thread_id} | "
+            f"Mode: {'DRY-RUN SAFE' if dry_run else 'LIVE SUBMISSION'} | Resumed: {is_resume}"
+        )
+        logger.info(
+            "Starting dashboard agent workflow (thread_id=%s, dry_run=%s, resumed=%s)",
+            run_thread_id,
+            dry_run,
+            is_resume,
+        )
         start_time = time.time()
+        checkpointer = None
         try:
-            from agent.graph import build_job_agent_graph, get_initial_state
+            from agent.graph import build_job_agent_graph, get_checkpointer, get_initial_state
 
-            _append_log("Initializing LangGraph state machine...")
-            agent = build_job_agent_graph()
-            initial_state = get_initial_state(dry_run=dry_run)
+            _append_log(f"Initializing LangGraph state machine with SQLite checkpointer (thread_id={run_thread_id})...")
+            checkpointer = get_checkpointer()
+            agent = build_job_agent_graph(checkpointer=checkpointer)
+            run_config = {"configurable": {"thread_id": run_thread_id}}
 
-            _append_log("Executing agent pipeline across 6 portals & enrichment nodes...")
-            final_state = agent.invoke(initial_state)
+            if is_resume:
+                existing_cp = checkpointer.get_tuple(run_config)
+                if existing_cp is None:
+                    raise ValueError(f"No checkpoint found for thread_id '{run_thread_id}'.")
+                _append_log(f"Resuming workflow from saved SQLite checkpoint (thread_id={run_thread_id})...")
+                final_state = agent.invoke(None, config=run_config)
+            else:
+                initial_state = get_initial_state(dry_run=dry_run)
+                initial_state["run_id"] = run_thread_id
+                _append_log(f"Executing agent pipeline across portals & enrichment nodes (thread_id={run_thread_id})...")
+                final_state = agent.invoke(initial_state, config=run_config)
 
             duration = round(time.time() - start_time, 2)
-            applied_cnt = final_state.get("total_applied", 0)
-            emailed_cnt = final_state.get("total_emailed", 0)
-            staged_cnt = len(final_state.get("approval_items", []))
+            state_dict = final_state if isinstance(final_state, dict) else {}
+            summary_metrics = state_dict.get("report_summary", {}).get("metrics", {})
+            applied_cnt = summary_metrics.get("applied", len(state_dict.get("applied_jobs", [])))
+            emailed_cnt = summary_metrics.get("emailed", len(state_dict.get("emailed_jobs", [])))
+            staged_cnt = summary_metrics.get("staged_approvals", len(state_dict.get("staged_approvals", [])))
 
-            _append_log(f"✅ [RUN COMPLETE] Duration: {duration}s | Staged for Approval: {staged_cnt} | Applied: {applied_cnt} | Emailed: {emailed_cnt}")
+            logger.info(
+                "Completed dashboard agent workflow (thread_id=%s, duration=%ss, staged=%s, applied=%s, emailed=%s)",
+                run_thread_id,
+                duration,
+                staged_cnt,
+                applied_cnt,
+                emailed_cnt,
+            )
+            _append_log(
+                f"✅ [RUN COMPLETE] Thread ID: {run_thread_id} | Duration: {duration}s | "
+                f"Staged for Approval: {staged_cnt} | Applied: {applied_cnt} | Emailed: {emailed_cnt}"
+            )
         except Exception as e:
-            logger.error(f"Error in background agent run: {e}", exc_info=True)
-            _append_log(f"❌ [AGENT ERROR] Pipeline encountered exception: {str(e)}")
+            logger.error("Error in background agent run (thread_id=%s): %s", run_thread_id, e, exc_info=True)
+            _append_log(f"❌ [AGENT ERROR] Thread ID {run_thread_id} encountered exception: {str(e)}")
         finally:
+            if checkpointer is not None and getattr(checkpointer, "conn", None) is not None:
+                try:
+                    checkpointer.conn.close()
+                except Exception:
+                    pass
             with agent_lock:
                 agent_running = False
 
@@ -1108,7 +1466,9 @@ def api_agent_run():
     return jsonify({
         "status": "started",
         "message": f"Autonomous Job Agent started in background thread (Dry-Run: {dry_run}).",
-        "dry_run": dry_run
+        "dry_run": dry_run,
+        "thread_id": run_thread_id,
+        "resumed": is_resume,
     })
 
 
@@ -1119,6 +1479,7 @@ def api_agent_status():
     return jsonify({
         "status": "success",
         "running": agent_running,
+        "thread_id": current_thread_id,
         "logs": agent_log_buffer[-60:],
         "buffer_size": len(agent_log_buffer),
         "timestamp": datetime.now().isoformat()

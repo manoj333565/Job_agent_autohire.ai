@@ -45,6 +45,8 @@ class NaukriScraper(BaseScraper):
             logger.warning("[NAUKRI] Playwright or playwright-stealth not installed. PROTECTED / UNAVAILABLE.")
             if self.mock_mode:
                 return self.get_mock_jobs(count=max_jobs)
+            self.last_status = "protected_unavailable"
+            self.last_status_reason = "playwright_unavailable"
             return []
 
         jobs = []
@@ -73,6 +75,8 @@ class NaukriScraper(BaseScraper):
 
                         page_title = (await page.title()).lower()
                         if "access denied" in page_title or "verify you are human" in page_title:
+                            self.last_status = "protected_unavailable"
+                            self.last_status_reason = f"site_protection_challenge ({page_title})"
                             logger.info(f"[NAUKRI] Site protection challenge active ({page_title}). Respecting site controls.")
                             break
 
@@ -128,6 +132,8 @@ class NaukriScraper(BaseScraper):
                         logger.debug(f"[NAUKRI] Page scrape error on {url}: {e}")
 
         except Exception as e:
+            self.last_status = "protected_unavailable"
+            self.last_status_reason = f"browser_error:{type(e).__name__}"
             logger.warning(f"[NAUKRI] Browser error: {e}")
         finally:
             if browser:
@@ -135,6 +141,10 @@ class NaukriScraper(BaseScraper):
                     await browser.close()
                 except Exception:
                     pass
+
+        if not jobs and self.last_status == "idle":
+            self.last_status = "protected_unavailable"
+            self.last_status_reason = "zero_listings_returned_under_site_protection"
 
         return jobs
 
