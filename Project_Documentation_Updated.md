@@ -51,8 +51,11 @@ The project follows a safety-first approach. The reported configuration keeps dr
 - Gemini-based job relevance scoring.
 - Semantic similarity scoring using SentenceTransformers.
 - Human-reviewed application and cold-email approval workflows.
-- HR contact discovery and personalized email drafting.
-- Gmail SMTP/IMAP integration.
+- HR contact discovery from PDF/CSV/provider sources, contact normalization, syntax and domain-MX checks.
+- Personalized cold email generation with candidate target-role selection, skill-tier-aware content, profile links, and unsubscribe footer.
+- Resume PDF validation, MIME attachment preparation, and full subject/body approval previews.
+- Human-approved Gmail SMTP dispatch with daily quotas, atomic execution claims, duplicate checks, suppression, and uncertain-outcome handling.
+- Gmail SMTP/IMAP integration and HR drip campaign staging.
 - Stateful LangGraph workflow orchestration.
 - SQLite-based cross-session memory and API caching.
 - APScheduler-based recurring execution.
@@ -87,8 +90,10 @@ Autohire.ai aims to centralize these activities:
 3. Remove duplicate and unsuitable listings.
 4. Prioritize jobs according to candidate skills and preferences.
 5. Manage application and email tasks through approval queues.
-6. Preserve run history and context across sessions.
-7. Provide safe scheduling, logging, and operational monitoring.
+6. Discover and validate HR contacts, prepare personalized cold emails, and attach the candidate resume.
+7. Enforce individual human approval, daily quotas, duplicate prevention, and recipient suppression before email dispatch.
+8. Preserve run history and context across sessions.
+9. Provide safe scheduling, logging, and operational monitoring.
 
 ---
 
@@ -311,40 +316,149 @@ flowchart TD
 
 ### F5 — HR Discovery and Cold Email System
 
-**Purpose:** Discover relevant HR contacts and prepare personalized outreach while preserving approval and sending limits.
+**Purpose:** Discover relevant HR contacts and prepare personalized outreach while preserving verification, human approval, daily sending limits, and execution traceability.
 
-**Reported mandatory capabilities:**
-- Contact-discovery waterfall (provider lookups, pattern generation, MX checks).
-- LLM-personalized email drafts.
-- Resume PDF validation and MIME attachment.
-- Gmail SMTP SSL on port 465.
-- Daily quotas.
-- Send delays.
+#### 5.1 Contact discovery and preparation
 
-**Reported bonus capabilities:**
-- IMAP monitoring for positive replies, bounces, and automatic replies.
-- CSV-based sequential HR drip campaign with duplicate prevention.
+The contact-discovery workflow accepts contact information from supported sources such as PDF-based HR contact lists, CSV imports, provider lookups, and generated address patterns.
 
-**Workflow:**
+**Contact-processing sequence:**
 
 ```mermaid
 flowchart TD
-    A["Approved Job / Contact Task"] --> B["Contact Discovery"]
-    B --> C["Cache → Provider APIs → Patterns → MX"]
-    C --> D["Verification / Trust Gate"]
-    D --> E["Personalized LLM Draft"]
-    E --> F["Resume PDF Validation + MIME Preparation"]
-    F --> G["Human Approval Queue"]
-    G --> H["Daily Quota + Delay + Atomic Claim"]
-    H --> I["SMTP Dispatch Only After Approval"]
-    I --> J["Email History Tracking"]
-    J --> K["IMAP Reply / Bounce Monitoring"]
-    J --> L["CSV Drip Campaign Staging"]
+    A["PDF / CSV / Configured Provider Sources"] --> B["Extract HR Contact Fields"]
+    B --> C["Normalize Name, Company and Designation"]
+    C --> D["Validate Email Syntax and Eligibility"]
+    D --> E["Check Domain MX Configuration"]
+    E --> F["Select Candidate Target Role from Profile"]
+    F --> G["Generate Personalized Subject and Email Body"]
+    G --> H["Prepare Resume Attachment and Stage for Review"]
 ```
 
-**Important:** MX validation checks domain mail-exchange configuration; it does not prove that an individual mailbox exists. The reported design keeps guessed addresses unverified and blocks unverified contacts from sending.
+Extracted records are normalized so that recipient name, email address, company, and HR designation can be handled consistently. Record repair and validation should preserve existing contact identifiers and historical execution records.
 
-**Challenges and reported responses:** Earlier review identified provider stubs, non-persistent quotas, incomplete IMAP deduplication, and missing drip integration. Later reports describe provider waterfall integration, SQLite quota tracking, UID-based IMAP deduplication, bounce parsing, PDF validation, and CSV drip staging. Actual provider API availability still needs live verification.
+A key distinction is maintained between the recipient's HR designation and the candidate's target role. For example, a recipient may be a Director of Talent Acquisition while the candidate is expressing interest in a Python Developer opportunity. The HR recipient's title must not be mistaken for the role being requested.
+
+#### 5.2 Personalized cold email generation
+
+The email-generation service prepares a professional subject and message body using recipient and candidate context.
+
+**Personalization inputs and rules:**
+
+- HR recipient name and company are used for a relevant greeting and context.
+- Candidate target roles are selected from the candidate profile, not from the HR recipient's designation.
+- Verified skill proficiency tiers are kept separate from additional skills listed in resume qualifications.
+- Candidate GitHub and LinkedIn links are taken from the candidate profile when available.
+- The message uses a professional introduction and a role-relevant request.
+- The generated content must not invent employment history, achievements, experience, or skill proficiency.
+- Both plain-text and HTML message bodies are prepared.
+- An unsubscribe footer is included in the message.
+- Recipient-specific cache keys prevent one contact's personalized message from being reused for another recipient.
+
+#### 5.3 Resume attachment and message construction
+
+Before a message is eligible for review, the workflow validates the configured resume PDF and prepares a MIME email message.
+
+The attachment is included as a PDF. The approval preview can display attachment metadata such as:
+
+- Attachment filename.
+- Configured file path.
+- Whether the file exists.
+- File size.
+- Whether the file is identified as a PDF.
+
+The reviewer can therefore inspect the intended attachment before approving the email.
+
+#### 5.4 Human approval and dispatch lifecycle
+
+Every prepared message is staged for review. A pending message is not an approved message, and an approved message is not proof of successful delivery.
+
+```mermaid
+flowchart TD
+    A["Contact Passes Validation"] --> B["Prepare Email Draft and Attachment"]
+    B --> C["Stage Queue Item as Pending"]
+    C --> D["Reviewer Inspects Recipient, Subject and Full Body"]
+    D --> E["Explicit Approval of Individual Queue Item"]
+    E --> F["Check Safety Flags, Quota and Duplicate Claims"]
+    F --> G["Gmail SMTP Delivery Attempt"]
+    G --> H["Record Outcome in Email History"]
+```
+
+The workflow tracks pending, approved, dispatching, sent, failed, and uncertain outcomes separately. Individual dispatch is tied to the exact requested queue ID and must not implicitly send other pending messages.
+
+#### 5.5 Contact verification
+
+The system checks email syntax and domain mail-exchange (MX) configuration as part of contact eligibility.
+
+**Important:** MX verification confirms that a domain advertises mail-exchange configuration. It does not prove that a specific mailbox exists, is monitored, or will accept a message. Contacts that fail required syntax, verification, eligibility, or suppression checks must remain excluded from dispatch.
+
+Historical contacts should be handled according to their recorded status. Previously sent contacts should not be automatically contacted again; failed contacts should not be blindly retried; and invalid contacts should be suppressed while preserving their historical records.
+
+#### 5.6 Email execution safeguards
+
+| Safeguard | Role in the cold mailing workflow |
+|---|---|
+| `DRY_RUN` gate | Prevents real delivery while dry-run mode is enabled. |
+| Human approval | Requires explicit reviewer approval before a message can be dispatched. |
+| Daily quota | Limits the number of real messages sent within the configured day. |
+| Atomic execution claim | Prevents concurrent workers from claiming the same queue item. |
+| Duplicate checks | Checks prior send history and duplicate active queue items. |
+| Suppression list | Blocks recipients marked invalid or suppressed. |
+| SMTP failure handling | Fails fast on authentication errors and avoids blind retries when delivery outcome is uncertain. |
+| Individual dispatch | Targets one exact approved queue ID. |
+| Batch dispatch safeguards | Selects approved drip items only and caps dispatch by approved count and remaining quota. |
+
+**Reported operating configuration in the supplied QA report:**
+
+| Setting | Reported value |
+|---|---:|
+| `DRY_RUN` | `True` |
+| `MOCK_MODE` | `False` |
+| `REQUIRE_HUMAN_APPROVAL` | `True` |
+| `MAX_EMAILS_PER_DAY` | `15` |
+| `DAILY_DRIP_LIMIT` | `15` |
+
+These values describe the configuration reported during the referenced QA run. Runtime settings should be checked in the application before any live operation. A configured daily limit is a maximum, not a target or instruction to send that many emails.
+
+The reported SMTP implementation uses Gmail SMTP with SSL on port 465 and a pre-send fallback to STARTTLS on port 587. Authentication failures are handled without an unsafe retry. Mid- or post-message-data disconnects and timeouts are treated as uncertain outcomes to avoid blind duplicate delivery.
+
+#### 5.7 Dashboard review features
+
+The reported approval-review workflow includes:
+
+- An approval-item detail view retrieved by its exact queue ID.
+- Recipient name, email address, company, HR designation, and candidate target role.
+- Complete email subject and plain-text body preview.
+- Sanitized HTML preview rendered in a sandboxed iframe.
+- Resume attachment information displayed alongside the message.
+- Warnings for incomplete preview data and content-review flags.
+- Batch-dispatch confirmation showing approved count, daily quota, and remaining capacity.
+- Exclusion of pending items from approved batch dispatch.
+
+These features allow the reviewer to inspect the recipient, message, target role, and attachment before making an approval decision.
+
+#### 5.8 Reported testing evidence
+
+The supplied Antigravity QA summary reported **71 tests passed, 1 warning, 0 failed, and 0 skipped** across selected isolated suites. The reported test setup used temporary SQLite databases and mocked SMTP/DNS.
+
+Reported coverage included HR drip repair and personalization, individual approval security, email execution claims, bulk approval security, preview API and HTML-sanitization checks, skill presentation separation, quota enforcement, and batch-dispatch selection.
+
+This is a reported isolated verification run. It does not mean real cold emails were delivered or that every recipient mailbox was verified. The project-wide test and runtime status is documented separately in **Section 11 — Testing and Runtime Evidence**.
+
+#### 5.9 Example end-to-end cold mailing lifecycle
+
+| Stage | Record or expected state |
+|---|---|
+| Contact import | Contact is extracted from a supported source and stored for review. |
+| Validation | Syntax, company/role fields, verification status, and eligibility are evaluated. |
+| Drafting | Personalized subject, body, and resume attachment metadata are prepared. |
+| Queue staging | Message enters the approval queue with status `pending`. |
+| Human review | Reviewer checks recipient, company, target role, content, and attachment. |
+| Approval | Only an explicitly approved item becomes eligible for dispatch. |
+| Dispatch | Safety gates, quota, suppression, duplicate checks, and atomic claim are enforced. |
+| History | The execution result is recorded as a distinct outcome. |
+
+**F5 summary:** The cold mailing subsystem connects contact discovery, validation, personalized drafting, resume attachment preparation, human review, controlled Gmail dispatch, and persistent execution history. Its purpose is to make recruiter outreach structured, reviewable, and traceable.
 
 ---
 
